@@ -1,14 +1,14 @@
 # pardl
 
-Fast, standalone parallel HTTP/HTTPS Range downloader for Windows written in C23.
+Fast, standalone parallel HTTP/HTTPS Range downloader for Linux and Windows, written in C23.
 
-`pardl` splits large downloads into byte ranges across concurrent OS threads (default 64, up to 128), fetches each range through Windows' built-in `curl.exe` over separate header and body binary pipes, and writes directly into the preallocated output file at exact 64-bit offsets via `pwrite()` — no temporary chunk files, no post-download concatenation, and no third-party TLS libraries.
+`pardl` splits large downloads into byte ranges across concurrent OS threads (default 64, up to 128), fetches each range through the system `curl` over separate header and body binary pipes, and writes directly into the preallocated output file at exact 64-bit offsets via `pwrite()`. No temporary chunk files or concatenation are needed.
 
 ## Features
 
-- **Parallel Range transfers**: Up to 128 concurrent OS pthreads (`--streams`, default `64`) with per-worker 1 MiB coalesced write buffers and independent file descriptors.
+- **Parallel Range transfers**: Up to 128 concurrent OS pthreads (`--streams`, default `64`) with per-worker 1 MiB coalesced write buffers. On Linux, workers use duplicates of the locked file descriptor so a symlink change during the download cannot redirect their writes.
 - **Zero temp files**: Writes directly to 64-bit offsets in the preallocated output file via `pwrite()`.
-- **Native Windows TLS via `curl.exe` without extra libraries**: Spawns `curl.exe` (>= 8.10.0, verified at startup) directly via `posix_spawnp()` (`-q` first to ignore ambient `.curlrc`, `--suppress-connect-headers`, HTTP/HTTPS protocol restrictions, separate `-D %` header pipe and stdout body pipe) with no `cmd.exe` shell layer between `pardl` and `curl.exe`. TLS (Schannel / system root certificates), proxy support, and HTTP/2 depend on the installed `curl.exe` build and system configuration.
+- **System curl** runs directly via `posix_spawnp()` with `-q` first to ignore `.curlrc`. PARDL restricts protocols to HTTP and HTTPS, suppresses proxy CONNECT headers, and reads response headers and body data from separate pipes. TLS, proxy support and HTTP/2 depend on the installed curl build.
 - **Origin-aware redirect handling**: Follows up to 20 HTTP redirects (`--max-redirs 20`), preserves curl's cross-origin credential protection when `Authorization`, `Cookie`, or URL userinfo are present, captures effective URLs dynamically without silent truncation, and automatically falls back to the original URL when a redirected effective URL would exceed Windows' command-line length limit.
 - **Strict HTTP 206 Range validation & trailer isolation**: Validates `Content-Range` start, end, total size, and framing on every 206 response before committing bytes, rejects ambiguous responses carrying both `Transfer-Encoding` and `Content-Length`, allows valid chunked (`Transfer-Encoding: chunked`) or close-delimited 206 responses without `Content-Length` bounded strictly by `Content-Range`, isolates HTTP trailers on the dedicated header channel so they cannot contaminate payload data, and enforces consistent strong `ETag` (`If-Match`) / `Last-Modified` validators across parallel chunks, resume, and single-stream fallback (omitting the `If-Match` request header only if the escaped Windows `CreateProcessW` command line overflows, while keeping strict response `ETag` verification).
 - **Resilient probing & automatic fallbacks**:
@@ -17,18 +17,38 @@ Fast, standalone parallel HTTP/HTTPS Range downloader for Windows written in C23
 - **Byte-accurate retries & stall recovery**: Resumes dropped chunks from the last flushed byte with exponential backoff, bounds writes to the validated response interval, and terminates stalled streams via `--timeout` plus a hard watchdog (`timeout + 5 s`).
 - **Resumable downloads (`--resume`, on by default)**: Supports resuming both interrupted parallel transfers (via atomically published `<output>.pardl` state sidecar) and tail-truncated / partially downloaded files on range-capable endpoints.
 - **Machine-readable status**: Optional atomic JSON progress file (`--status <file>`) updated at startup, every ~2 s during transfer, and on completion, error, or interruption.
-- **Filesystem-aware preallocation**: Sets the NTFS sparse flag (`fsutil sparse setflag`) before `ftruncate()` to avoid synchronous VDL zero-fill stalls on multi-GB files, and caps automatic chunk size to 16 MiB on non-sparse volumes (exFAT/FAT32) for files >512 MiB.
+- **Filesystem-aware preallocation** uses `ftruncate()` directly on Linux. On Windows it sets the NTFS sparse flag (`fsutil sparse setflag`) before `ftruncate()` to avoid synchronous VDL zero-fill stalls on multi-GB files, and caps automatic chunk size to 16 MiB on non-sparse volumes (exFAT/FAT32) for files >512 MiB.
 
 ## Requirements
 
-- **Runtime**: Windows 10 or Windows 11 (x64) with **`curl.exe` 8.10.0 or newer** in `PATH` (for example, updated Windows 10/11 `C:\Windows\System32\curl.exe` or a newer official Windows `curl.exe` build). `pardl` checks `curl.exe -q -V` at startup because header-pipe isolation (`-D %`) requires curl 8.10.0+.
+- **Linux** requires `curl` 8.10.0 or newer on `PATH`, GNU Make and a C23 compiler with pthread support. Tested on x86-64 Omarchy with FTLC 0.5.4, FTLC 0.5.5 and GCC 16.
+- **Windows runtime**: Windows 10 or Windows 11 (x64) with **`curl.exe` 8.10.0 or newer** in `PATH` (for example, updated Windows 10/11 `C:\Windows\System32\curl.exe` or a newer official Windows `curl.exe` build). `pardl` checks `curl.exe -q -V` at startup because header-pipe isolation (`-D %`) requires curl 8.10.0+.
 - **Optional runtime tool**: `fsutil.exe` (built into Windows) for NTFS sparse-file optimization; if unavailable or on a non-NTFS volume, `pardl` falls back cleanly.
-- **Build**: FTLC 0.5.4+ (`ftlc.exe`, x64-windows) — see [Building](#building).
+- **Windows build**: FTLC 0.5.4+ (`ftlc.exe`, x64-windows) — see [Building](#building).
 - **Tests**: Python 3.11+ (standard library only, no third-party packages).
 
 ## Building
 
-### With FTLC (sole verified build target)
+### Linux (including Omarchy)
+
+From the repository root, run the following commands.
+
+```sh
+make
+./pardl --version
+make test
+make install
+```
+
+Make prefers `ftlc` on `PATH` and falls back to `cc`. Use `make -B CC=gcc` or `make -B CC=/path/to/ftlc` to rebuild with a specific compiler. The optional install step puts `pardl` in `~/.local/bin` by default. Set `PREFIX` to change the installation directory.
+
+For example, download the public FTLC 0.5.5 Linux release with four streams.
+
+```sh
+pardl https://github.com/rysana-os/ftlc/releases/download/0.5.5/ftlc-x64-linux ftlc-x64-linux --streams 4
+```
+
+### Windows with FTLC
 
 Run `build.cmd` from the repository root (or any directory):
 
@@ -60,15 +80,15 @@ ftlc.exe -std=gnu23 -O3 -Wall -Wextra -Werror -pthread -o pardl.exe src\pardl.c
 
 ### Porting guidance for other compilers
 
-**FTLC 0.5.4 (x64-windows)** is the sole verified build target for 0.1.0. `src/pardl.c` is a single C23 translation unit that relies on a POSIX-style runtime (`64-bit off_t`, `<stdatomic.h>`, `<pthread.h>`, `<spawn.h>`, `<poll.h>`, `flock`, `pwrite`, `ftruncate`, `pipe`, `FD_CLOEXEC`, `posix_spawnp`, `kill`, `waitpid`, `clock_gettime`, `nanosleep`) together with Windows tool names (`curl.exe`, `NUL`, `fsutil.exe`).
+The Windows build targets **FTLC 0.5.4+ (x64-windows)**. `src/pardl.c` is a single C23 translation unit that relies on a POSIX-style runtime (`64-bit off_t`, `<stdatomic.h>`, `<pthread.h>`, `<spawn.h>`, `<poll.h>`, `flock`, `pwrite`, `ftruncate`, `pipe`, `FD_CLOEXEC`, `posix_spawnp`, `kill`, `waitpid`, `clock_gettime`, `nanosleep`) together with Windows tool names (`curl.exe`, `NUL`, `fsutil.exe`).
 
 - **MSVC / native MinGW-w64** do not provide `posix_spawnp()`, `pwrite()`, `flock()`, or `kill()` natively and would require Win32 shims (`CreateProcessW`, `OVERLAPPED` writes, `LockFileEx`, `TerminateProcess`).
-- **Cygwin / MSYS2 / POSIX compilers (GCC 13+ / Clang 17+)** provide the POSIX APIs (older GCC 13 / Clang 17 builds may require `-std=gnu2x` instead of `-std=gnu23`); adapting `"curl.exe"` -> `"curl"`, `"NUL"` -> `"/dev/null"`, and skipping `fsutil.exe` is untested porting guidance.
+- **Other POSIX environments** such as Cygwin and MSYS2 remain untested. The native Linux implementation selects `curl`, `/dev/null`, and Linux filesystem handling when `__linux__` is defined.
 
 ## CLI Reference
 
 ```text
-Usage: pardl.exe <url> <output-file> [options]
+Usage: pardl <url> <output-file> [options]
 ```
 
 Value-taking long options accept either `--option value` or `--option=value`. Boolean and info flags (`--resume`, `--no-resume`, `--quiet`, `--version`, `--help`) reject attached `=value` syntax. Use `--` to end option parsing before positional arguments that begin with `-`.
@@ -182,8 +202,8 @@ When `--status <file>` is provided, `pardl` writes to a unique exclusively creat
 
 ## Limitations
 
-- **Windows-oriented**: Invokes Windows' `curl.exe`, `NUL`, and `fsutil.exe`. Non-Windows POSIX platforms are not tested.
-- **Process-per-stream model**: Each active stream spawns a `curl.exe` child process. For very small files (<1 MiB), process spawn overhead outweighs parallelism; `pardl` is designed for tens-of-MiB to multi-GiB transfers.
+- **Linux paths** are case-sensitive on typical Linux filesystems. The output can be a symlink to an existing regular file. When using `--status`, the URL and output name must be valid UTF-8 so they can be recorded in JSON. PARDL stores its checkpoint next to the resolved target and rejects symlinks for status and checkpoint files. Hard-link checkpoint detection covers only the same directory. Resume using the original path if links span multiple directories.
+- **Process-per-stream model**: Each active stream spawns a curl child process. For very small files (<1 MiB), process spawn overhead outweighs parallelism; `pardl` is designed for tens-of-MiB to multi-GiB transfers.
 - **FTLC runtime dependency**: The supported Windows build relies on FTLC (0.5.4 experimental x64-windows) for its built-in POSIX runtime (`pthreads`, `posix_spawnp`, `poll`, `flock`, 64-bit `pwrite`).
 - **NTFS sparse file attribute**: For fresh files larger than 16 MiB (and prefix resumes with more than 512 MiB remaining), `pardl` sets the NTFS sparse attribute (`fsutil.exe sparse setflag`) before `ftruncate()` so writing high-offset chunks does not trigger a synchronous multi-GB Valid Data Length (VDL) zero-fill stall. Once the download completes, all ranges are populated with real data; the sparse flag itself remains set unless cleared manually (`fsutil sparse setflag <file> 0`).
 - **exFAT / FAT32 volumes**: Non-sparse filesystems reject `fsutil sparse setflag`. On those volumes, when remaining transfer size exceeds 512 MiB and `--chunk-size` is not explicitly set, `pardl` automatically caps chunk size to 16 MiB so workers advance sequentially with bounded VDL lead. Passing a very large manual `--chunk-size` on exFAT may still trigger OS zero-fill pauses.
@@ -193,7 +213,9 @@ When `--status <file>` is provided, `pardl` writes to a unique exclusively creat
 
 ## Testing
 
-The self-contained Python 3.11+ test suite spins up local `127.0.0.1` HTTP servers and verifies redirects, cross-origin credential protection, custom headers, status JSON, `405 HEAD` fallback, strict HTTP 206 Range validation, chunked responses with HTTP trailers, no-range and mixed `200`-to-Range single-stream fallbacks, mid-chunk disconnects, excess trailing bytes, hung-stream timeout recovery, preallocation/sidecar failure safety, checkpoint interrupt/resume, validator-checked resume, path collision rejection, single-writer locking, and CLI validation:
+On Linux, run `make test` or `python3 tests/run_tests.py --exe ./pardl`. Two Windows path tests are skipped on Linux.
+
+The self-contained Python 3.11+ test suite spins up local `127.0.0.1` HTTP servers and verifies redirects, cross-origin credential protection, custom headers, status JSON, `405 HEAD` fallback, strict HTTP 206 Range validation, chunked responses with HTTP trailers, no-range and mixed `200`-to-Range single-stream fallbacks, mid-chunk disconnects, excess trailing bytes, hung-stream timeout recovery, preallocation/sidecar failure safety, checkpoint interrupt/resume, validator-checked resume, path collision rejection, single-writer locking, and CLI validation. On Windows, run the following command.
 
 ```cmd
 python tests\run_tests.py
