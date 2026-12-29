@@ -1,12 +1,21 @@
 /*
- * pardl.c — Fast parallel HTTP Range downloader (C23, built with FTLC on Windows x64)
+ * pardl.c — Fast parallel HTTP Range downloader (C23, Linux and Windows x64)
  *
  * Uses OS pthreads + independent file descriptors (pwrite at 64-bit offsets) +
- * Windows built-in curl.exe spawned directly via posix_spawnp() with separate
+ * system curl spawned directly via posix_spawnp() with separate
  * header (-D %) and body pipes (no shell escaping hazards, no temp chunk files).
  */
 
 #define _POSIX_C_SOURCE 200809L
+#ifdef __linux__
+#define _XOPEN_SOURCE 700
+#define CURL_PROGRAM "curl"
+#define NULL_DEVICE "/dev/null"
+#else
+/* FTLC targets Windows without defining _WIN32. */
+#define CURL_PROGRAM "curl.exe"
+#define NULL_DEVICE "NUL"
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
@@ -209,6 +218,7 @@ struct DownloadCtx {
     _Atomic int64_t downloaded_bytes;
     pthread_mutex_t err_mu;
     Worker         *workers;
+    int             lock_fd;  /* borrowed until all workers have joined */
     _Atomic int     active_streams;
     int             num_workers;
     bool            saw_missing_etag_206;
@@ -522,7 +532,7 @@ static bool is_sensitive_origin_header(const char *hdr) {
 /* Decode one UTF-8 character from *pp and return how many Windows UTF-16 code units it maps to.
  * Valid BMP code points (U+0000..U+FFFF) -> 1 code unit.
  * Valid supplementary code points (U+10000..U+10FFFF) -> 2 code units (surrogate pair).
- * Invalid/overlong/surrogate UTF-8 bytes -> advance 1 byte and return 1 code unit (safe upper bound). */
+ * Invalid/overlong/surrogate UTF-8 bytes -> advance 1 byte and return 0. */
 static size_t utf8_next_utf16_units(const unsigned char **pp) {
     const unsigned char *p = *pp;
     unsigned char c = *p;
@@ -557,15 +567,25 @@ static size_t utf8_next_utf16_units(const unsigned char **pp) {
         }
     }
     *pp = p + 1;
-    return 1;
+    return 0;
 }
 
+#ifdef __linux__
+static bool valid_utf8(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (!utf8_next_utf16_units(&p)) return false;
+    }
+    return true;
+}
+#else
 static size_t utf8_utf16_len(const char *s) {
     if (!s) return 0;
     size_t units = 0;
     const unsigned char *p = (const unsigned char *)s;
     while (*p) {
-        units += utf8_next_utf16_units(&p);
+        size_t u = utf8_next_utf16_units(&p);
+        units += u ? u : 1; /* count malformed bytes conservatively */
     }
     return units;
 }
@@ -597,13 +617,15 @@ static size_t win_quoted_arg_len(const char *s) {
             p++;
         } else {
             size_t u = utf8_next_utf16_units(&p);
-            len += bs + u;
+            len += bs + (u ? u : 1);
             bs = 0;
         }
     }
     len += bs * 2; /* double trailing backslashes before closing quote */
     return len;
 }
+
+#endif
 
 static bool is_cmdline_too_long_errno(int err) {
     return err == ENAMETOOLONG || err == E2BIG;
@@ -626,6 +648,10 @@ static RequestUrls select_request_urls(const Config *cfg, const ProbeResult *pro
     const char *alt = NULL;
     const char *effective = probe->effective_url;
     if (is_origin_safe_effective_url(cfg, effective) && strcmp(effective, cfg->url) != 0) {
+#ifdef __linux__
+        preferred = effective;
+        alt = cfg->url;
+#else
         /* Prefer the effective URL unless that argument alone already reaches
          * CreateProcessW's hard limit and the original is strictly shorter. */
         size_t units = win_quoted_arg_len(effective);
@@ -635,9 +661,14 @@ static RequestUrls select_request_urls(const Config *cfg, const ProbeResult *pro
             preferred = effective;
             alt = cfg->url;
         }
+#endif
     }
     const char *head = probe->head_url;
+#ifdef __linux__
+    bool head_first = head && strlen(head) < strlen(preferred);
+#else
     bool head_first = head && win_quoted_arg_len(head) < win_quoted_arg_len(preferred);
+#endif
     if (head_first) urls.items[urls.count++] = head;
     urls.items[urls.count++] = preferred;
     if (alt) urls.items[urls.count++] = alt;
@@ -650,6 +681,7 @@ static const char *request_url_at(const RequestUrls *urls, int attempt) {
     return urls->items[attempt % urls->count];
 }
 
+#ifndef __linux__
 /* Windows-aware path canonicalization for artifact collision detection.
  * Matches Win32 GetFullPathName / NTFS semantics for nonexistent files:
  *  - rejects Win32 device/extended prefixes (\\?\, \\.\) and NTFS alternate data streams (:)
@@ -1072,6 +1104,38 @@ static char *derive_state_path(const char *output_path, bool *out_invalid_syntax
         if (out_invalid_syntax) *out_invalid_syntax = true;
         return NULL;
     }
+#else
+/* Resolve the parent even before the leaf exists. Preserve case, trailing
+ * dots, backslashes and other ordinary Linux filename characters. */
+static bool resolve_linux_path(const char *path, char out[PATH_MAX]) {
+    if (realpath(path, out)) return true;
+    if (errno != ENOENT) return false;
+    struct stat st;
+    if (lstat(path, &st) == 0 || errno != ENOENT) return false; /* dangling link */
+    const char *slash = strrchr(path, '/');
+    const char *leaf = slash ? slash + 1 : path;
+    if (!*leaf || strlen(path) >= PATH_MAX) return false;
+    char parent[PATH_MAX];
+    size_t len = (size_t)(leaf - path);
+    memcpy(parent, path, len);
+    parent[len] = '\0';
+    if (!realpath(len ? parent : ".", out)) return false;
+    size_t used = strlen(out);
+    if (used + 1 + strlen(leaf) >= PATH_MAX) return false;
+    if (used > 1) out[used++] = '/';
+    strcpy(out + used, leaf);
+    return true;
+}
+
+static char *derive_state_path(const char *output_path, bool *out_invalid_syntax) {
+    if (out_invalid_syntax) *out_invalid_syntax = false;
+    char resolved_out[PATH_MAX];
+    if (!resolve_linux_path(output_path, resolved_out)) {
+        fprintf(stderr, "error: cannot resolve output path: %s\n", output_path);
+        if (out_invalid_syntax) *out_invalid_syntax = true;
+        return NULL;
+    }
+#endif
     size_t rlen = strlen(resolved_out);
     char *sp = (char *)malloc(rlen + 16);
     if (!sp) {
@@ -1117,6 +1181,7 @@ static bool path_list_add(PathList *pl, const char *path) {
     return true;
 }
 
+#ifndef __linux__
 /* Determine whether an existing directory (parent_dir) uses case-sensitive filename lookups
  * (e.g. NTFS per-directory FileCaseSensitiveInfo) using an existing entry name in parent_dir
  * that contains at least one ASCII letter.
@@ -1206,7 +1271,7 @@ static int query_dir_case_sensitive_fsutil(const char *parent_dir) {
                    (fcntl(out_pfd[0], F_SETFD, FD_CLOEXEC) == 0) &&
                    (fcntl(out_pfd[1], F_SETFD, FD_CLOEXEC) == 0);
     if (prep_ok) {
-        nul_fd = open("NUL", O_WRONLY, 0);
+        nul_fd = open(NULL_DEVICE, O_WRONLY, 0);
         if (nul_fd < 0 || fcntl(nul_fd, F_SETFD, FD_CLOEXEC) != 0) {
             prep_ok = false;
         }
@@ -1560,6 +1625,68 @@ static bool find_legacy_alias_sidecars(const char *output_path, const char *stat
     return true;
 }
 
+#else
+/* A hard link may have its own checkpoint in this directory. Otherwise a
+ * preallocated, incomplete file could be mistaken for a finished download. */
+static bool find_legacy_alias_sidecars(const char *output_path, const char *state_path,
+                                       const struct stat *out_st_opt, PathList *out_list,
+                                       int *out_errno) {
+    path_list_free(out_list);
+    if (out_errno) *out_errno = 0;
+    struct stat output_st;
+    if (!out_st_opt) {
+        if (stat(output_path, &output_st) != 0) {
+            if (errno == ENOENT) return true;
+            if (out_errno) *out_errno = errno;
+            return false;
+        }
+        out_st_opt = &output_st;
+    }
+    if (!S_ISREG(out_st_opt->st_mode) || out_st_opt->st_nlink < 2) return true;
+
+    /* state_path is absolute and already resolved, including parent symlinks. */
+    size_t prefix = (size_t)(strrchr(state_path, '/') + 1 - state_path);
+    char path[PATH_MAX];
+    memcpy(path, state_path, prefix);
+    path[prefix] = '\0';
+    DIR *dir = opendir(path);
+    if (!dir) {
+        if (out_errno) *out_errno = errno;
+        return false;
+    }
+    int error = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            error = errno;
+            break;
+        }
+        const char *name = entry->d_name;
+        size_t len = strlen(name);
+        if (len <= 6 || strcmp(name + len - 6, ".pardl") ||
+            !strcmp(name, state_path + prefix)) continue;
+        if (prefix + len >= sizeof(path)) {
+            error = ENAMETOOLONG;
+            break;
+        }
+        memcpy(path + prefix, name, len - 6);
+        path[prefix + len - 6] = '\0';
+        struct stat entry_st;
+        if (lstat(path, &entry_st) != 0 || entry_st.st_dev != out_st_opt->st_dev ||
+            entry_st.st_ino != out_st_opt->st_ino) continue;
+        memcpy(path + prefix + len - 6, ".pardl", 7);
+        if (!path_list_add(out_list, path)) {
+            error = ENOMEM;
+            break;
+        }
+    }
+    closedir(dir);
+    if (out_errno) *out_errno = error;
+    return error == 0;
+}
+#endif
+
 static bool unlink_legacy_sidecars_checked(const PathList *legacy_sidecars, int *out_errno,
                                            const char **out_failed_path) {
     if (out_errno) *out_errno = 0;
@@ -1575,6 +1702,59 @@ static bool unlink_legacy_sidecars_checked(const PathList *legacy_sidecars, int 
     return true;
 }
 
+#ifdef __linux__
+static bool validate_artifact_paths(const Config *cfg, const char *state_path,
+                                    const PathList *legacy_sidecars) {
+    const char *paths[] = {cfg->output_path, state_path, cfg->status_path};
+    char resolved[3][PATH_MAX];
+    struct stat info[3];
+    bool exists[3];
+    for (int i = 0; i < 3 && paths[i]; ++i) {
+        /* Atomic replacement of a sidecar/status symlink would change its
+         * meaning on the next run. Only follow symlinks for the output. */
+        exists[i] = (i == 0 ? stat(paths[i], &info[i]) : lstat(paths[i], &info[i])) == 0;
+        if ((exists[i] ? !S_ISREG(info[i].st_mode) : errno != ENOENT) ||
+            !resolve_linux_path(paths[i], resolved[i])) {
+            fprintf(stderr, "error: invalid download or metadata path: %s\n", paths[i]);
+            return false;
+        }
+        for (int j = 0; j < i; ++j) {
+            if (strcmp(resolved[i], resolved[j]) == 0 ||
+                (exists[i] && exists[j] && info[i].st_dev == info[j].st_dev &&
+                 info[i].st_ino == info[j].st_ino)) {
+                fprintf(stderr, "error: conflicting paths: %s and %s\n", paths[i], paths[j]);
+                return false;
+            }
+        }
+    }
+    for (size_t n = 0; n < legacy_sidecars->count; ++n) {
+        const char *alias = legacy_sidecars->paths[n];
+        struct stat st;
+        if (lstat(alias, &st) != 0 || !S_ISREG(st.st_mode) ||
+            (exists[0] && st.st_dev == info[0].st_dev && st.st_ino == info[0].st_ino) ||
+            (cfg->status_path && exists[2] && st.st_dev == info[2].st_dev &&
+             st.st_ino == info[2].st_ino)) {
+            fprintf(stderr, "error: invalid or conflicting alias checkpoint: %s\n", alias);
+            return false;
+        }
+    }
+    /* Do not let status publication create a checkpoint for another name
+     * of this output, even if the checkpoint does not exist yet. */
+    if (cfg->status_path && exists[0]) {
+        size_t len = strlen(resolved[2]);
+        if (len > 6 && !strcmp(resolved[2] + len - 6, ".pardl")) {
+            resolved[2][len - 6] = '\0';
+            struct stat stem;
+            if (stat(resolved[2], &stem) == 0 && stem.st_dev == info[0].st_dev &&
+                stem.st_ino == info[0].st_ino) {
+                fprintf(stderr, "error: --status conflicts with an output alias checkpoint\n");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#else
 static bool validate_artifact_paths(const Config *cfg, const char *state_path,
                                     const PathList *legacy_sidecars) {
     char syn_err[256];
@@ -1768,6 +1948,8 @@ static bool validate_artifact_paths(const Config *cfg, const char *state_path,
 
     return true;
 }
+
+#endif
 
 /* Defense-in-depth post-lock identity check: once output_path is open and locked on disk,
  * verify that neither state_path nor status_path resolves via OS filesystem aliases
@@ -2596,10 +2778,17 @@ static bool reap_standalone_child(pid_t pid, bool force_kill, int64_t grace_ms, 
     return ok;
 }
 
+#ifdef __linux__
+/* ftruncate can extend a file with holes directly on Linux. */
+static bool try_set_sparse_flag(const char *path) {
+    (void)path;
+    return true;
+}
+#else
 /* Try setting NTFS sparse flag via built-in fsutil.exe so ftruncate + high-offset pwrite
  * avoids synchronous VDL zero-filling on huge files. Returns true on NTFS, false on exFAT/FAT32. */
 static bool try_set_sparse_flag(const char *path) {
-    int nul_fd = open_cloexec("NUL", O_WRONLY, 0);
+    int nul_fd = open_cloexec(NULL_DEVICE, O_WRONLY, 0);
     if (nul_fd < 0) return false;
 
     posix_spawn_file_actions_t fa;
@@ -2633,7 +2822,9 @@ static bool try_set_sparse_flag(const char *path) {
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
-/* Parse curl major.minor[.patch] from `curl.exe -q -V` first line ("curl X.Y.Z ..."). */
+#endif
+
+/* Parse curl major.minor[.patch] from `curl -q -V` first line ("curl X.Y.Z ..."). */
 static bool parse_curl_version_str(const char *out, int *out_maj, int *out_min, int *out_pat) {
     if (!out) return false;
     const char *p = out;
@@ -2671,7 +2862,7 @@ static bool parse_curl_version_str(const char *out, int *out_maj, int *out_min, 
     return true;
 }
 
-/* Verify installed curl.exe is >= 8.10.0 (required for `-D %` stderr header dumping). */
+/* Verify installed curl is >= 8.10.0 (required for `-D %` stderr header dumping). */
 static bool check_curl_version(void) {
     int out_pfd[2] = {-1, -1};
     int nul_fd = -1;
@@ -2681,7 +2872,7 @@ static bool check_curl_version(void) {
                    (fcntl(out_pfd[0], F_SETFD, FD_CLOEXEC) == 0) &&
                    (fcntl(out_pfd[1], F_SETFD, FD_CLOEXEC) == 0);
     if (prep_ok) {
-        nul_fd = open("NUL", O_WRONLY, 0);
+        nul_fd = open(NULL_DEVICE, O_WRONLY, 0);
         if (nul_fd < 0 || fcntl(nul_fd, F_SETFD, FD_CLOEXEC) != 0) {
             prep_ok = false;
         }
@@ -2694,7 +2885,7 @@ static bool check_curl_version(void) {
     }
     pthread_rwlock_unlock(&g_spawn_rwlock);
     if (!prep_ok) {
-        fprintf(stderr, "error: failed to prepare curl.exe version check: %s\n", strerror(saved_errno));
+        fprintf(stderr, "error: failed to prepare curl version check: %s\n", strerror(saved_errno));
         return false;
     }
 
@@ -2704,7 +2895,7 @@ static bool check_curl_version(void) {
         close(out_pfd[0]);
         close(out_pfd[1]);
         close(nul_fd);
-        fprintf(stderr, "error: failed to prepare curl.exe version check: %s\n", strerror(saved_errno));
+        fprintf(stderr, "error: failed to prepare curl version check: %s\n", strerror(saved_errno));
         return false;
     }
 
@@ -2720,14 +2911,14 @@ static bool check_curl_version(void) {
         close(out_pfd[0]);
         close(out_pfd[1]);
         close(nul_fd);
-        fprintf(stderr, "error: failed to prepare curl.exe version check: %s\n", strerror(saved_errno));
+        fprintf(stderr, "error: failed to prepare curl version check: %s\n", strerror(saved_errno));
         return false;
     }
 
-    char *argv[] = {(char *)"curl.exe", (char *)"-q", (char *)"-V", NULL};
+    char *argv[] = {(char *)CURL_PROGRAM, (char *)"-q", (char *)"-V", NULL};
     pid_t pid = 0;
     pthread_rwlock_rdlock(&g_spawn_rwlock);
-    int rc = posix_spawnp(&pid, "curl.exe", &fa, NULL, argv, environ);
+    int rc = posix_spawnp(&pid, CURL_PROGRAM, &fa, NULL, argv, environ);
     pthread_rwlock_unlock(&g_spawn_rwlock);
 
     posix_spawn_file_actions_destroy(&fa);
@@ -2737,7 +2928,7 @@ static bool check_curl_version(void) {
     if (rc != 0 || pid <= 0) {
         close(out_pfd[0]);
         fprintf(stderr,
-                "error: cannot run curl.exe (%s); pardl requires curl.exe >= %d.%d.%d in PATH\n",
+                "error: cannot run curl (%s); pardl requires curl >= %d.%d.%d in PATH\n",
                 strerror(rc != 0 ? rc : ENOENT), MIN_CURL_MAJOR, MIN_CURL_MINOR, MIN_CURL_PATCH);
         return false;
     }
@@ -2780,7 +2971,7 @@ static bool check_curl_version(void) {
     bool reaped = reap_standalone_child(pid, !eof_hit, 2000, &st);
     if (!reaped || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
         fprintf(stderr,
-                "error: curl.exe -q -V failed; pardl requires curl.exe >= %d.%d.%d in PATH\n",
+                "error: curl -q -V failed; pardl requires curl >= %d.%d.%d in PATH\n",
                 MIN_CURL_MAJOR, MIN_CURL_MINOR, MIN_CURL_PATCH);
         return false;
     }
@@ -2788,7 +2979,7 @@ static bool check_curl_version(void) {
     int maj = 0, min = 0, pat = 0;
     if (!parse_curl_version_str(vbuf, &maj, &min, &pat)) {
         fprintf(stderr,
-                "error: could not parse curl.exe version output; pardl requires curl.exe >= %d.%d.%d\n",
+                "error: could not parse curl version output; pardl requires curl >= %d.%d.%d\n",
                 MIN_CURL_MAJOR, MIN_CURL_MINOR, MIN_CURL_PATCH);
         return false;
     }
@@ -2797,7 +2988,7 @@ static bool check_curl_version(void) {
               (maj == MIN_CURL_MAJOR && min == MIN_CURL_MINOR && pat >= MIN_CURL_PATCH);
     if (!ok) {
         fprintf(stderr,
-                "error: curl.exe %d.%d.%d is unsupported; pardl requires curl.exe >= %d.%d.%d "
+                "error: curl %d.%d.%d is unsupported; pardl requires curl >= %d.%d.%d "
                 "(required for -D %% header pipe isolation)\n",
                 maj, min, pat, MIN_CURL_MAJOR, MIN_CURL_MINOR, MIN_CURL_PATCH);
         return false;
@@ -2805,7 +2996,7 @@ static bool check_curl_version(void) {
     return true;
 }
 
-/* Spawn curl.exe with separate stdout (body/metadata) and stderr (headers via -D %) pipes.
+/* Spawn curl with separate stdout (body/metadata) and stderr (headers via -D %) pipes.
  * Uses rwlock: exclusive wrlock during pipe+FD_CLOEXEC setup, shared rdlock during posix_spawnp. */
 static bool spawn_curl_dual(char *const argv[], pid_t *out_pid,
                             int *out_body_fd, int *out_hdr_fd) {
@@ -2867,7 +3058,7 @@ static bool spawn_curl_dual(char *const argv[], pid_t *out_pid,
 
     pid_t pid = 0;
     pthread_rwlock_rdlock(&g_spawn_rwlock);
-    int rc = posix_spawnp(&pid, "curl.exe", &fa, NULL, argv, environ);
+    int rc = posix_spawnp(&pid, CURL_PROGRAM, &fa, NULL, argv, environ);
     pthread_rwlock_unlock(&g_spawn_rwlock);
 
     posix_spawn_file_actions_destroy(&fa);
@@ -3388,7 +3579,7 @@ static int build_curl_common_args(const Config *cfg, const char *target_url,
     snprintf(timeout_buf, timeout_cap, "%d", cfg->timeout_sec);
     bool same_orig = urls_same_origin(cfg->url, target_url);
 
-    argv[n++] = (char *)"curl.exe";
+    argv[n++] = (char *)CURL_PROGRAM;
     argv[n++] = (char *)"-q"; /* Must be first option: disable ambient .curlrc */
     argv[n++] = (char *)"-s";
     argv[n++] = (char *)"-L";
@@ -3440,7 +3631,7 @@ static bool store_effective_url_slice(ProbeResult *res, const char *s, size_t le
         return false;
     }
     if (!eof) {
-        snprintf(err_buf, err_cap, "failed to read complete effective URL from curl.exe");
+        snprintf(err_buf, err_cap, "failed to read complete effective URL from curl");
         return false;
     }
     if (!s || len == 0) {
@@ -3483,7 +3674,7 @@ static bool store_effective_url(ProbeResult *res, const StrBuf *sb, bool truncat
                                      truncated || (sb && sb->oom), eof, err_buf, err_cap);
 }
 
-/* Parse `%{size_download}\n%{url_effective}` emitted by curl.exe -w on probe_range_zero. */
+/* Parse `%{size_download}\n%{url_effective}` emitted by curl -w on probe_range_zero. */
 static bool parse_probe_size_and_url(ProbeResult *res, const StrBuf *sb, bool truncated, bool eof,
                                      int64_t *out_size_download, char *err_buf, size_t err_cap) {
     *out_size_download = -1;
@@ -3493,18 +3684,18 @@ static bool parse_probe_size_and_url(ProbeResult *res, const StrBuf *sb, bool tr
         return false;
     }
     if (!eof || !sb || !sb->data || sb->len == 0) {
-        snprintf(err_buf, err_cap, "failed to read complete probe metadata from curl.exe");
+        snprintf(err_buf, err_cap, "failed to read complete probe metadata from curl");
         return false;
     }
     const char *nl = (const char *)memchr(sb->data, '\n', sb->len);
     if (!nl) {
-        snprintf(err_buf, err_cap, "malformed curl.exe probe metadata (missing delimiter)");
+        snprintf(err_buf, err_cap, "malformed curl probe metadata (missing delimiter)");
         return false;
     }
     size_t line1_len = (size_t)(nl - sb->data);
     int64_t sz = -1;
     if (!parse_int64_str(sb->data, line1_len, &sz) || sz < 0) {
-        snprintf(err_buf, err_cap, "invalid size_download reported by curl.exe");
+        snprintf(err_buf, err_cap, "invalid size_download reported by curl");
         return false;
     }
     *out_size_download = sz;
@@ -3514,14 +3705,14 @@ static bool parse_probe_size_and_url(ProbeResult *res, const StrBuf *sb, bool tr
 }
 
 /* Step 1a: Probe via HEAD to resolve redirects, Content-Length, Accept-Ranges, and validators.
- * Headers arrive on stderr (-D %), effective URL arrives unambiguously on stdout (-o NUL -w). */
+ * Headers arrive on stderr (-D %), effective URL arrives unambiguously on stdout (-o to null device, -w). */
 static bool probe_head(const Config *cfg, ProbeResult *res) {
     char *argv[256];
     char timeout_buf[32];
     int argc = build_curl_common_args(cfg, cfg->url, argv, 240, timeout_buf, sizeof(timeout_buf), true);
     argv[argc++] = (char *)"--head";
     argv[argc++] = (char *)"-o";
-    argv[argc++] = (char *)"NUL";
+    argv[argc++] = (char *)NULL_DEVICE;
     argv[argc++] = (char *)"-w";
     argv[argc++] = (char *)"%{url_effective}";
     argv[argc++] = (char *)"--url";
@@ -3533,7 +3724,7 @@ static bool probe_head(const Config *cfg, ProbeResult *res) {
     int hdr_fd = -1;
     if (!spawn_curl_dual(argv, &pid, &body_fd, &hdr_fd)) {
         snprintf(res->err_msg, sizeof(res->err_msg),
-                 "failed to spawn curl.exe for HEAD probe: %s", strerror(errno));
+                 "failed to spawn curl for HEAD probe: %s", strerror(errno));
         return false;
     }
 
@@ -3575,7 +3766,7 @@ static bool probe_head(const Config *cfg, ProbeResult *res) {
     if (!reaped) {
         http_headers_free(&h);
         free(eff_sb.data);
-        snprintf(res->err_msg, sizeof(res->err_msg), "failed to reap curl.exe after HEAD probe");
+        snprintf(res->err_msg, sizeof(res->err_msg), "failed to reap curl after HEAD probe");
         return false;
     }
     if (!hdr_ok) {
@@ -3691,7 +3882,7 @@ static bool probe_range_zero(const Config *cfg, const char *target_url,
         argv[argc++] = (char *)"-H";
         argv[argc++] = (char *)"Range: bytes=0-0";
         argv[argc++] = (char *)"-o";
-        argv[argc++] = (char *)"NUL";
+        argv[argc++] = (char *)NULL_DEVICE;
         argv[argc++] = (char *)"-w";
         argv[argc++] = (char *)"%{size_download}\n%{url_effective}";
         argv[argc++] = (char *)"--url";
@@ -3708,7 +3899,7 @@ static bool probe_range_zero(const Config *cfg, const char *target_url,
     }
     if (!spawned) {
         snprintf(res->err_msg, sizeof(res->err_msg),
-                 "failed to spawn curl.exe for Range probe: %s", strerror(spawn_errno));
+                 "failed to spawn curl for Range probe: %s", strerror(spawn_errno));
         return false;
     }
 
@@ -3765,7 +3956,7 @@ static bool probe_range_zero(const Config *cfg, const char *target_url,
     if (!reaped) {
         http_headers_free(&h);
         free(meta_sb.data);
-        snprintf(res->err_msg, sizeof(res->err_msg), "failed to reap curl.exe after Range probe");
+        snprintf(res->err_msg, sizeof(res->err_msg), "failed to reap curl after Range probe");
         return false;
     }
     if (!hdr_ok) {
@@ -4413,7 +4604,7 @@ static bool download_chunk(Worker *w, int out_fd, uint8_t *write_buf, Chunk *chu
             if (consec_fails > cfg->retries) {
                 char emsg[256];
                 snprintf(emsg, sizeof(emsg),
-                         "failed to spawn curl.exe for chunk stream: %s", strerror(spawn_errno));
+                         "failed to spawn curl for chunk stream: %s", strerror(spawn_errno));
                 set_ctx_error(ctx, emsg);
                 return false;
             }
@@ -4659,7 +4850,7 @@ static bool download_chunk(Worker *w, int out_fd, uint8_t *write_buf, Chunk *chu
         bool reaped = reap_child_supervised(&w->pid_mu, &w->child_pid, need_kill, 2000, &st);
         if (!reaped) {
             /* Retain unresolved child ownership in w->child_pid and abort worker cleanly */
-            set_ctx_error(ctx, "failed to reap curl.exe child process");
+            set_ctx_error(ctx, "failed to reap curl child process");
             return false;
         }
 
@@ -4754,11 +4945,29 @@ static bool download_chunk(Worker *w, int out_fd, uint8_t *write_buf, Chunk *chu
     return false;
 }
 
+static int open_worker_output(const DownloadCtx *ctx, bool reset) {
+#ifdef __linux__
+    /* A symlink can change during the probe. Keep writing to the inode
+     * we locked. F_DUPFD_CLOEXEC also prevents inheritance by curl. */
+    int fd = fcntl(ctx->lock_fd, F_DUPFD_CLOEXEC, 3);
+    if (fd >= 0 && reset && (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) < 0)) {
+        /* A duplicate shares its file offset. Rewind on every single-stream retry. */
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+#else
+    return open_cloexec(ctx->cfg->output_path, O_RDWR | (reset ? O_CREAT | O_TRUNC : 0), 0666);
+#endif
+}
+
 static void *parallel_worker_main(void *arg) {
     Worker *w = (Worker *)arg;
     DownloadCtx *ctx = w->ctx;
 
-    int out_fd = open_cloexec(ctx->cfg->output_path, O_RDWR, 0666);
+    int out_fd = open_worker_output(ctx, false);
     if (out_fd < 0) {
         int saved = errno;
         char emsg[256];
@@ -4824,7 +5033,7 @@ static void *single_worker_main(void *arg) {
             if (atomic_load(&g_abort)) break;
         }
 
-        int out_fd = open_cloexec(cfg->output_path, O_RDWR | O_CREAT | O_TRUNC, 0666);
+        int out_fd = open_worker_output(ctx, true);
         if (out_fd < 0) {
             int saved = errno;
             char emsg[256];
@@ -4859,7 +5068,7 @@ static void *single_worker_main(void *arg) {
             if (attempt == cfg->retries) {
                 char emsg[256];
                 snprintf(emsg, sizeof(emsg),
-                         "failed to spawn curl.exe for single-stream download: %s", strerror(spawn_errno));
+                         "failed to spawn curl for single-stream download: %s", strerror(spawn_errno));
                 set_ctx_error(ctx, emsg);
             }
             continue;
@@ -5024,7 +5233,7 @@ static void *single_worker_main(void *arg) {
         }
 
         if (!reaped) {
-            set_ctx_error(ctx, "failed to reap curl.exe child process in single-stream download");
+            set_ctx_error(ctx, "failed to reap curl child process in single-stream download");
             break;
         }
 
@@ -5329,7 +5538,7 @@ static bool validate_custom_header(const char *hdr, char *err_buf, size_t err_ca
 
 static void print_usage(FILE *fp) {
     fprintf(fp,
-        "Usage: pardl.exe <url> <output-file> [options]\n\n"
+        "Usage: pardl <url> <output-file> [options]\n\n"
         "Options:\n"
         "  --streams N            Concurrent streams (default: 64, min: 1, max: 128)\n"
         "  --header \"Name: Val\"   Custom HTTP header (repeatable)\n"
@@ -5492,6 +5701,14 @@ static bool parse_cli(int argc, char **argv, Config *cfg) {
     cfg->url = pos_args[0];
     cfg->output_path = pos_args[1];
 
+#ifdef __linux__
+    /* Linux argv can contain arbitrary bytes, but these two strings must
+     * round-trip through the UTF-8 status document. */
+    if (cfg->status_path && (!valid_utf8(cfg->url) || !valid_utf8(cfg->output_path))) {
+        fprintf(stderr, "error: --status requires a UTF-8 URL and output path\n");
+        return false;
+    }
+#endif
     if (has_crlf(cfg->url)) {
         fprintf(stderr, "error: URL must not contain CR or LF\n");
         return false;
@@ -5528,25 +5745,13 @@ static int run_single_stream_fallback(const Config *cfg, const RequestUrls *urls
                                       const PathList *legacy_sidecars, int lock_fd) {
     /* Maintain B1 invariant: truncate any preallocated output file BEFORE removing sidecars
      * so an incomplete full-length file can never exist without a sidecar. */
-    if (lock_fd >= 0) {
-        if (ftruncate(lock_fd, 0) != 0) {
-            int saved = errno;
-            fprintf(stderr, "error: failed to reset output file before single-stream fallback: %s\n",
-                    strerror(saved));
-            int ec = 1;
-            report_terminal_status(cfg, total_bytes, 0, 0, false, &ec);
-            return ec;
-        }
-    } else {
-        int tfd = open_cloexec(cfg->output_path, O_RDWR | O_CREAT | O_TRUNC, 0666);
-        if (tfd < 0) {
-            int saved = errno;
-            fprintf(stderr, "error: cannot create %s: %s\n", cfg->output_path, strerror(saved));
-            int ec = 1;
-            report_terminal_status(cfg, total_bytes, 0, 0, false, &ec);
-            return ec;
-        }
-        close(tfd);
+    if (ftruncate(lock_fd, 0) != 0) {
+        int saved = errno;
+        fprintf(stderr, "error: failed to reset output file before single-stream fallback: %s\n",
+                strerror(saved));
+        int ec = 1;
+        report_terminal_status(cfg, total_bytes, 0, 0, false, &ec);
+        return ec;
     }
 
     if (state_path && unlink(state_path) != 0 && errno != ENOENT) {
@@ -5579,6 +5784,7 @@ static int run_single_stream_fallback(const Config *cfg, const RequestUrls *urls
     DownloadCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.cfg = cfg;
+    ctx.lock_fd = lock_fd;
     ctx.urls = urls;
     ctx.probed_total_bytes = total_bytes;
     if ((etag && etag[0] != '\0' && !replace_strdup(&ctx.etag, etag)) ||
@@ -5672,7 +5878,7 @@ static int run_single_stream_fallback(const Config *cfg, const RequestUrls *urls
     run_coordinator_loop(&ctx, t0, 0, false);
     pthread_join(worker->thread, NULL);
     if (!reclaim_workers(worker, 1)) {
-        set_ctx_error(&ctx, "curl.exe child process could not be reaped");
+        set_ctx_error(&ctx, "curl child process could not be reaped");
     }
     ctx.workers = NULL;
 
@@ -5693,7 +5899,7 @@ static int run_single_stream_fallback(const Config *cfg, const RequestUrls *urls
         report_terminal_status(cfg, exp_total, final_bytes, 0, false, &exit_code);
     } else {
         struct stat st;
-        if (stat(cfg->output_path, &st) != 0) {
+        if (fstat(lock_fd, &st) != 0) {
             int saved = errno;
             fprintf(stderr, "error: cannot stat final output file %s: %s\n",
                     cfg->output_path, strerror(saved));
@@ -5788,7 +5994,7 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    /* Verify curl.exe >= 8.10.0 is available (required for -D % header pipe isolation) */
+    /* Verify curl >= 8.10.0 is available (required for -D % header pipe isolation) */
     if (!check_curl_version()) {
         path_list_free(&legacy_sidecars);
         free(state_path);
@@ -5796,8 +6002,22 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+#ifdef __linux__
+    /* Keep both handlers installed while an interrupted transfer checkpoints. */
+    struct sigaction action = {0};
+    action.sa_handler = on_signal;
+    if (sigemptyset(&action.sa_mask) != 0 || sigaction(SIGINT, &action, NULL) != 0 ||
+        sigaction(SIGTERM, &action, NULL) != 0) {
+        fprintf(stderr, "error: cannot install interrupt handlers: %s\n", strerror(errno));
+        path_list_free(&legacy_sidecars);
+        free(state_path);
+        retry_retained_children(true);
+        return 1;
+    }
+#else
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+#endif
 
     /* Acquire exclusive output lock BEFORE publishing initial status so a rejected
      * second writer can never overwrite the active writer's status JSON. */
@@ -5882,6 +6102,26 @@ int main(int argc, char **argv) {
         retry_retained_children(true);
         return 1;
     }
+
+#ifdef __linux__
+    /* If both names were missing on a case-folding filesystem, an initial
+     * status write may have created the checkpoint name too. Detect that
+     * before the probe can consume JSON as a checkpoint or overwrite it. */
+    if (cfg.status_path) {
+        struct stat status_st, state_st;
+        if (lstat(state_path, &state_st) == 0 && lstat(cfg.status_path, &status_st) == 0 &&
+            state_st.st_dev == status_st.st_dev && state_st.st_ino == status_st.st_ino) {
+            fprintf(stderr, "error: --status aliases the resume state path\n");
+            unlink(cfg.status_path);
+            if (created_new_out) unlink(cfg.output_path);
+            close(lock_fd);
+            path_list_free(&legacy_sidecars);
+            free(state_path);
+            retry_retained_children(true);
+            return 2;
+        }
+    }
+#endif
 
     ProbeResult probe;
     if (!probe_target(&cfg, &probe)) {
@@ -6351,6 +6591,7 @@ int main(int argc, char **argv) {
     DownloadCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.cfg = &cfg;
+    ctx.lock_fd = lock_fd;
     ctx.urls = &urls;
     ctx.state_path = state_path;
     ctx.probed_total_bytes = probe.total_bytes;
@@ -6469,7 +6710,7 @@ int main(int argc, char **argv) {
     }
     /* Retry any unresolved child PIDs; never free workers or destroy pid_mu while a PID is unresolved */
     if (!reclaim_workers(workers, initialized)) {
-        set_ctx_error(&ctx, "one or more curl.exe child processes could not be reaped");
+        set_ctx_error(&ctx, "one or more curl child processes could not be reaped");
     }
     ctx.workers = NULL;
 

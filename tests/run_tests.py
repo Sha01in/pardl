@@ -21,9 +21,10 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -166,6 +167,10 @@ class PardlTestHandler(BaseHTTPRequestHandler):
                     "x_custom": self.headers.get("X-Custom"),
                 }
             )
+
+        if parts.query == "pause-head":
+            state.lock_hold_entered.set()
+            state.lock_hold_event.wait(timeout=10)
 
         if path == "/redirect":
             target = (
@@ -919,7 +924,11 @@ class PardlTestHandler(BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", "none")
             self.send_header("Content-Length", "8")
             self.end_headers()
-            self._safe_write(b"ABCDEFGH")
+            # A partial first body exercises rewind on the duplicated file descriptor.
+            if parts.query == "pause-head" and state.first_get_for_range(path, None):
+                self._safe_write(b"ABC")
+            else:
+                self._safe_write(b"ABCDEFGH")
             return
 
         if path in ("/etag-16k-backslashes", "/etag-16k-backslashes-mutate"):
@@ -2454,18 +2463,19 @@ def test_16_status_path_collision_and_lifecycle(tc: TestCtx) -> None:
     assert_eq(res1.returncode, 2, "status == output must fail with exit 2")
     assert_eq(out_file.read_bytes(), b"PRESERVE_ME", "output must be untouched on exact collision")
 
-    # Case-insensitive collision on Windows
-    res2 = run_pardl(
-        tc.exe,
-        [f"{tc.base_url}/asset", str(out_file), "--status", str(tc.workdir / "targetfile.bin"), "--quiet"],
-    )
-    assert_eq(res2.returncode, 2, "case-insensitive status == output must fail with exit 2")
-    assert_eq(out_file.read_bytes(), b"PRESERVE_ME", "output must be untouched on case-insensitive collision")
+    if os.name == "nt":
+        # Case-insensitive collision on Windows
+        res2 = run_pardl(
+            tc.exe,
+            [f"{tc.base_url}/asset", str(out_file), "--status", str(tc.workdir / "targetfile.bin"), "--quiet"],
+        )
+        assert_eq(res2.returncode, 2, "case-insensitive status == output must fail with exit 2")
+        assert_eq(out_file.read_bytes(), b"PRESERVE_ME", "output must be untouched on case-insensitive collision")
 
     # Relative path collision
     res3 = run_pardl(
         tc.exe,
-        [f"{tc.base_url}/asset", "TargetFile.bin", "--status", "./targetfile.bin", "--quiet"],
+        [f"{tc.base_url}/asset", "TargetFile.bin", "--status", "./TargetFile.bin", "--quiet"],
         cwd=tc.workdir,
     )
     assert_eq(res3.returncode, 2, "relative status == output must fail with exit 2")
@@ -2569,9 +2579,15 @@ def test_18_interrupted_checkpoint_resume_noncontiguous(tc: TestCtx) -> None:
         assert checkpoint_ready, "expected periodic checkpoint with unfinished chunk 0 and completed later chunks"
     finally:
         proc.terminate()
+        if sys.platform.startswith("linux"):
+            # A second SIGTERM during cleanup must not revert to the default action.
+            time.sleep(0.01)
+            proc.terminate()
         tc.state.slow_first_chunk_hold.set()
         proc.wait(timeout=5)
 
+    if sys.platform.startswith("linux"):
+        assert_eq(proc.returncode, 130, "repeated SIGTERM must checkpoint and exit cleanly")
     assert sidecar.exists(), "sidecar must remain after interrupted transfer"
 
     # Restart with default --resume and verify ONLY unfinished chunk 0 is fetched
@@ -2730,14 +2746,14 @@ def test_21_b1_truncated_checkpoint_publish_before_resize(tc: TestCtx) -> None:
     c1 = struct.pack("<qqq", 4, 7, 6)  # claims bytes 4..5 done
     sidecar.write_bytes(hdr + c0 + c1)
 
-    # Block atomic replacement of sidecar on Windows by holding it open without delete/replace sharing
-    with sidecar.open("rb"):
-        res_blocked = run_pardl(
-            tc.exe,
-            [f"{tc.base_url}/small8", str(out_file), "--streams", "1", "--quiet"],
-        )
-    assert res_blocked.returncode != 0, "blocked checkpoint update must fail"
-    assert_eq(out_file.stat().st_size, 3, "truncated output must NOT be extended before checkpoint is published")
+    if os.name == "nt" or os.geteuid() != 0:
+        with block_sidecar_removal(sidecar):
+            res_blocked = run_pardl(
+                tc.exe,
+                [f"{tc.base_url}/small8", str(out_file), "--streams", "1", "--quiet"],
+            )
+        assert res_blocked.returncode != 0, "blocked checkpoint update must fail"
+        assert_eq(out_file.stat().st_size, 3, "truncated output must NOT be extended before checkpoint is published")
 
     # After releasing the blocker, resume must fetch bytes 3..7 and produce exact "abcdefgh"
     res_ok = run_pardl(
@@ -2749,6 +2765,8 @@ def test_21_b1_truncated_checkpoint_publish_before_resize(tc: TestCtx) -> None:
 
 
 def test_22_b5_missing_file_windows_path_aliases(tc: TestCtx) -> None:
+    if os.name != "nt":
+        raise TestSkipped("requires Windows path aliases")
     drive = os.path.splitdrive(str(tc.workdir))[0]
     assert drive, f"expected Windows drive letter in {tc.workdir}"
 
@@ -3073,7 +3091,7 @@ def test_27_lock_before_status_and_curl_version_check(tc: TestCtx) -> None:
 
     fake_dir = tc.workdir / "fake_curl_bin"
     fake_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(tc.exe, fake_dir / "curl.exe")
+    shutil.copy(tc.exe, fake_dir / ("curl.exe" if os.name == "nt" else "curl"))
     env_fake = os.environ.copy()
     env_fake["PATH"] = str(fake_dir)
     out_fake = tc.workdir / "fake_curl.bin"
@@ -3157,6 +3175,8 @@ def test_28_validator_reconcile_lm_before_new_etag_and_head_range_drop(tc: TestC
 
 
 def test_29_windows_83_short_name_resume_and_collision(tc: TestCtx) -> None:
+    if os.name != "nt":
+        raise TestSkipped("requires Windows path aliases")
     long_dir = tc.workdir / "some_long_directory_name"
     long_dir.mkdir(parents=True, exist_ok=True)
     out_long = long_dir / "somelongfilename.bin"
@@ -3785,8 +3805,21 @@ def _open_windows_delete_locked(path: Path) -> int:
     return handle
 
 
-def _close_windows_handle(handle: int) -> None:
-    ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+@contextmanager
+def block_sidecar_removal(path: Path) -> Iterator[None]:
+    if os.name == "nt":
+        handle = _open_windows_delete_locked(path)
+        try:
+            yield
+        finally:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+    else:
+        mode = path.parent.stat().st_mode
+        path.parent.chmod(0o555)
+        try:
+            yield
+        finally:
+            path.parent.chmod(mode)
 
 
 def test_36_ignored_range_200_validates_before_fallback(tc: TestCtx) -> None:
@@ -3901,55 +3934,47 @@ def test_37_legacy_sidecar_hardlink_locked_unlink_and_ambiguity(tc: TestCtx) -> 
     assert_eq(res_a3.returncode, 0, f"post-clean follow-up failed (stderr={res_a3.stderr!r})")
     assert_eq(out_alias.read_bytes(), b"ABCDEFGH", "must NOT mix ABCDefgh from leftover hardlinked checkpoint")
 
-    # Part B: Locked alias/canonical sidecar unlink failures MUST fail (never silently retain checkpoint)
-    # B1: Single-stream fallback with locked alias sidecar
-    out_main.write_bytes(b"abcd\x00\x00\x00\x00")
-    sidecar_alias.write_bytes(sidecar_bytes)
-    st_b1 = hl_work / "locked_single.status.json"
-    h_lock = _open_windows_delete_locked(sidecar_alias)
-    try:
-        res_b1 = run_pardl(
-            tc.exe,
-            [f"{tc.base_url}/upper8-no-range", str(out_main), "--status", str(st_b1), "--quiet"],
-        )
-    finally:
-        _close_windows_handle(h_lock)
-    assert_eq(res_b1.returncode, 1, f"locked alias sidecar on single-stream must fail (stderr={res_b1.stderr!r})")
-    assert_eq(json.loads(st_b1.read_text(encoding="utf-8"))["done"], False, "locked single-stream status.done")
-    assert out_main.read_bytes() != b"ABCDEFGH", "must NOT write completed ABCDEFGH while alias sidecar is locked"
+    if os.name == "nt" or os.geteuid() != 0:
+        # Part B: Locked alias/canonical sidecar unlink failures MUST fail (never silently retain checkpoint)
+        # B1: Single-stream fallback with locked alias sidecar
+        out_main.write_bytes(b"abcd\x00\x00\x00\x00")
+        sidecar_alias.write_bytes(sidecar_bytes)
+        st_b1 = tc.workdir / "locked_single.status.json"
+        with block_sidecar_removal(sidecar_alias):
+            res_b1 = run_pardl(
+                tc.exe,
+                [f"{tc.base_url}/upper8-no-range", str(out_main), "--status", str(st_b1), "--quiet"],
+            )
+        assert_eq(res_b1.returncode, 1, f"locked alias sidecar on single-stream must fail (stderr={res_b1.stderr!r})")
+        assert_eq(json.loads(st_b1.read_text(encoding="utf-8"))["done"], False, "locked single-stream status.done")
+        assert out_main.read_bytes() != b"ABCDEFGH", "must NOT write completed ABCDEFGH while alias sidecar is locked"
 
-    # B2: Empty-file branch with locked alias sidecar
-    out_main.write_bytes(b"abcd\x00\x00\x00\x00")
-    sidecar_alias.write_bytes(sidecar_bytes)
-    st_b2 = hl_work / "locked_empty.status.json"
-    h_lock = _open_windows_delete_locked(sidecar_alias)
-    try:
-        res_b2 = run_pardl(
-            tc.exe,
-            [f"{tc.base_url}/empty-head", str(out_main), "--status", str(st_b2), "--quiet"],
-        )
-    finally:
-        _close_windows_handle(h_lock)
-    assert_eq(res_b2.returncode, 1, f"locked alias sidecar on empty file must fail (stderr={res_b2.stderr!r})")
-    assert_eq(json.loads(st_b2.read_text(encoding="utf-8"))["done"], False, "locked empty-file status.done")
+        # B2: Empty-file branch with locked alias sidecar
+        out_main.write_bytes(b"abcd\x00\x00\x00\x00")
+        sidecar_alias.write_bytes(sidecar_bytes)
+        st_b2 = tc.workdir / "locked_empty.status.json"
+        with block_sidecar_removal(sidecar_alias):
+            res_b2 = run_pardl(
+                tc.exe,
+                [f"{tc.base_url}/empty-head", str(out_main), "--status", str(st_b2), "--quiet"],
+            )
+        assert_eq(res_b2.returncode, 1, f"locked alias sidecar on empty file must fail (stderr={res_b2.stderr!r})")
+        assert_eq(json.loads(st_b2.read_text(encoding="utf-8"))["done"], False, "locked empty-file status.done")
 
-    # B3: Single-stream fallback with locked canonical sidecar
-    if sidecar_alias.exists():
-        sidecar_alias.unlink()
-    out_main.write_bytes(b"abcd\x00\x00\x00\x00")
-    sidecar_main.write_bytes(sidecar_bytes)
-    st_b3 = hl_work / "locked_canon.status.json"
-    h_lock = _open_windows_delete_locked(sidecar_main)
-    try:
-        res_b3 = run_pardl(
-            tc.exe,
-            [f"{tc.base_url}/upper8-no-range", str(out_main), "--status", str(st_b3), "--quiet"],
-        )
-    finally:
-        _close_windows_handle(h_lock)
-    assert_eq(res_b3.returncode, 1, f"locked canonical sidecar on single-stream must fail (stderr={res_b3.stderr!r})")
-    assert_eq(json.loads(st_b3.read_text(encoding="utf-8"))["done"], False, "locked canonical status.done")
-    sidecar_main.unlink()
+        # B3: Single-stream fallback with locked canonical sidecar
+        if sidecar_alias.exists():
+            sidecar_alias.unlink()
+        out_main.write_bytes(b"abcd\x00\x00\x00\x00")
+        sidecar_main.write_bytes(sidecar_bytes)
+        st_b3 = tc.workdir / "locked_canon.status.json"
+        with block_sidecar_removal(sidecar_main):
+            res_b3 = run_pardl(
+                tc.exe,
+                [f"{tc.base_url}/upper8-no-range", str(out_main), "--status", str(st_b3), "--quiet"],
+            )
+        assert_eq(res_b3.returncode, 1, f"locked canonical sidecar on single-stream must fail (stderr={res_b3.stderr!r})")
+        assert_eq(json.loads(st_b3.read_text(encoding="utf-8"))["done"], False, "locked canonical status.done")
+        sidecar_main.unlink()
 
     # Part C: Ambiguity check MUST run BEFORE empty-file and single-stream destructive branches
     for ep, label in (("/empty-head", "empty-file"), ("/upper8-no-range", "single-stream")):
@@ -4149,16 +4174,17 @@ def test_40_unrelated_trailing_dot_space_pardl_preserved(tc: TestCtx) -> None:
 def test_41_case_sensitive_ntfs_hardlinked_sidecars(tc: TestCtx) -> None:
     cs_dir = tc.workdir / "case_sensitive_ntfs_dir"
     cs_dir.mkdir(parents=True, exist_ok=True)
-    enable = subprocess.run(
-        ["fsutil.exe", "file", "setCaseSensitiveInfo", str(cs_dir), "enable"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    if enable.returncode != 0:
-        raise TestSkipped(
-            f"fsutil setCaseSensitiveInfo unavailable on {cs_dir} (rc={enable.returncode}: {enable.stderr.strip() or enable.stdout.strip()})"
+    if os.name == "nt":
+        enable = subprocess.run(
+            ["fsutil.exe", "file", "setCaseSensitiveInfo", str(cs_dir), "enable"],
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
+        if enable.returncode != 0:
+            raise TestSkipped(
+                f"fsutil setCaseSensitiveInfo unavailable on {cs_dir} (rc={enable.returncode}: {enable.stderr.strip() or enable.stdout.strip()})"
+            )
 
     hdr = struct.pack("<QIIq256s128s", 0x4C44525054415453, 2, 2, 8, b"", b"")
     c0 = struct.pack("<qqq", 0, 3, 4)
@@ -4278,13 +4304,14 @@ def test_41_case_sensitive_ntfs_hardlinked_sidecars(tc: TestCtx) -> None:
     # case variants and uppercase .PARDL status paths, while still rejecting exact same-case collisions
     empty_cs = tc.workdir / "empty_case_sensitive_dir"
     empty_cs.mkdir(parents=True, exist_ok=True)
-    enable_empty = subprocess.run(
-        ["fsutil.exe", "file", "setCaseSensitiveInfo", str(empty_cs), "enable"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert_eq(enable_empty.returncode, 0, f"failed to enable case sensitivity on {empty_cs}")
+    if os.name == "nt":
+        enable_empty = subprocess.run(
+            ["fsutil.exe", "file", "setCaseSensitiveInfo", str(empty_cs), "enable"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert_eq(enable_empty.returncode, 0, f"failed to enable case sensitivity on {empty_cs}")
 
     # F1: Initially nonexistent Out.bin + --status out.bin in an EMPTY case-sensitive directory
     f1_out = empty_cs / "Out.bin"
@@ -4327,15 +4354,16 @@ def test_41_case_sensitive_ntfs_hardlinked_sidecars(tc: TestCtx) -> None:
         )
         assert_eq(res_f4.returncode, 2, f"exact same-case collision {st_name} must fail with exit 2")
 
-    # F5: Ordinary case-insensitive dir MUST still reject case-variant status & uppercase .PARDL
-    ci_dir = tc.workdir / "ordinary_ci_dir"
-    ci_dir.mkdir(parents=True, exist_ok=True)
-    for st_name in ("ciout.bin", "CiOut.bin.PARDL"):
-        res_f5 = run_pardl(
-            tc.exe,
-            [f"{tc.base_url}/small8", str(ci_dir / "CiOut.bin"), "--status", str(ci_dir / st_name), "--streams", "1", "--quiet"],
-        )
-        assert_eq(res_f5.returncode, 2, f"case-insensitive dir must reject {st_name} with exit 2")
+    if os.name == "nt":
+        # F5: Ordinary case-insensitive dir MUST still reject case-variant status & uppercase .PARDL
+        ci_dir = tc.workdir / "ordinary_ci_dir"
+        ci_dir.mkdir(parents=True, exist_ok=True)
+        for st_name in ("ciout.bin", "CiOut.bin.PARDL"):
+            res_f5 = run_pardl(
+                tc.exe,
+                [f"{tc.base_url}/small8", str(ci_dir / "CiOut.bin"), "--status", str(ci_dir / st_name), "--streams", "1", "--quiet"],
+            )
+            assert_eq(res_f5.returncode, 2, f"case-insensitive dir must reject {st_name} with exit 2")
 
 
 def test_42_if_match_attempted_before_omit(tc: TestCtx) -> None:
@@ -4826,7 +4854,8 @@ def test_49_range_probe_retry_403_405_without_alternate(tc: TestCtx) -> None:
     # The target either overflows at spawn or has already returned 405. A transient
     # 403/405 on the remaining original URL must still allow another attempt.
     for orig, target, first_probes in (
-        ("/probe-redir-overflow403", "/probe-target-403", []),
+        # Linux can spawn curl with the full 32.7 KB target and receive its 403.
+        ("/probe-redir-overflow403", "/probe-target-403", [] if os.name == "nt" else ["/probe-target-403"]),
         ("/probe-redir-both405", "/probe-target-405", ["/probe-target-405"]),
     ):
         tc.state.reset_counters()
@@ -4888,9 +4917,153 @@ def test_51_range_probe_retry_head_target_after_get_redirect(tc: TestCtx) -> Non
     probes = [r["path"] for r in tc.state.get_requests if r["range"] == (0, 0)]
     assert_eq(probes, [target, orig, target, cdn], "Range probes through CDN redirect")
     transfers = [r for r in tc.state.get_requests if r["range"] != (0, 0)]
-    assert_eq([r["path"] for r in transfers], [target, target, cdn], "conditional transfer retry")
+    # On Linux the long CDN URL and If-Match fit together on the first retry.
+    expected = [target, target, cdn] if os.name == "nt" else [target, cdn]
+    assert_eq([r["path"] for r in transfers], expected, "conditional transfer retry")
     tag = '"' + "e" * 4000 + '"'
     assert all(r["if_match"] == tag for r in transfers), "every transfer must carry the complete If-Match"
+
+
+def test_linux_paths(tc: TestCtx) -> None:
+    alias = tc.workdir / "alias"
+    alias.symlink_to(tc.workdir, target_is_directory=True)
+    out = tc.workdir / r"Linux:File\name. "
+    url = f"{tc.base_url}/small8"
+    for suffix in ("", ".pardl"):
+        status = alias / (out.name + suffix)
+        result = run_pardl(tc.exe, [url, str(out), "--status", str(status)], cwd=tc.workdir)
+        assert_eq(result.returncode, 2, "alias collision before file creation")
+        assert not out.exists() and not status.exists()
+
+    status = alias / "status.json"
+    result = run_pardl(tc.exe, [url, str(out), "--status", str(status)], cwd=tc.workdir)
+    assert_eq(result.returncode, 0, result.stderr)
+    assert_eq(out.read_bytes(), b"abcdefgh", "literal Linux filename")
+    assert_eq(json.loads(status.read_text())["output"], str(out), "status filename")
+    assert not (tc.workdir / "NUL").exists()
+
+    other = tc.workdir / "other"
+    os.link(out, other)
+    for path in (other, Path(f"{other}.pardl")):
+        result = run_pardl(tc.exe, [url, str(out), "--status", str(path)], cwd=tc.workdir)
+        assert_eq(result.returncode, 2, "hard-linked output or checkpoint collision")
+    assert_eq(out.read_bytes(), b"abcdefgh", "hard-linked output preserved")
+
+
+def test_linux_unrelated_checkpoints(tc: TestCtx) -> None:
+    url = f"{tc.base_url}/small8"
+    (tc.workdir / "foo").touch()
+    out = tc.workdir / "foo.pardl"
+    out.touch()
+    linked = tc.workdir / "linked"
+    os.link(out, linked)
+    result = run_pardl(tc.exe, [url, str(out)])
+    assert_eq(result.returncode, 0, result.stderr)
+    assert_eq(linked.read_bytes(), b"abcdefgh", "hard-linked .pardl output")
+
+    (tc.workdir / "other").touch()
+    unrelated = tc.workdir / "other.pardl"
+    unrelated.symlink_to("other")
+    result = run_pardl(tc.exe, [url, str(linked), "--no-resume"])
+    assert_eq(result.returncode, 0, result.stderr)
+    assert unrelated.is_symlink()
+    unrelated.unlink()
+    unrelated.touch()
+    result = run_pardl(tc.exe, [url, str(linked), "--status", str(unrelated)])
+    assert_eq(result.returncode, 0, result.stderr)
+    assert json.loads(unrelated.read_bytes())["done"]
+
+    if os.geteuid() != 0:
+        parent = tc.workdir / "search-only"
+        child = parent / "directory"
+        child.mkdir(parents=True)
+        parent.chmod(0o111)
+        try:
+            result = run_pardl(tc.exe, [url, str(child)])
+            assert_eq(result.returncode, 2, "directory rejected without scanning parent")
+        finally:
+            parent.chmod(0o755)
+
+
+def test_linux_symlink_metadata(tc: TestCtx) -> None:
+    url = f"{tc.base_url}/small8"
+    dest = tc.workdir / "dest"
+    dest.mkdir()
+    target = dest / "target"
+    link = tc.workdir / "out"
+    link.symlink_to(target)
+    result = run_pardl(tc.exe, [url, str(link)])
+    assert_eq(result.returncode, 2, "dangling output link")
+    assert not target.exists()
+
+    target.write_bytes(b"abcd" + bytes(4))
+    state = dest / "target.pardl"
+    status = tc.workdir / "status"
+    for path in (state, status):
+        for referent in (tc.workdir / "missing", tc.workdir / "existing"):
+            if referent.name == "existing":
+                referent.write_bytes(b"preserve")
+            path.symlink_to(referent)
+            result = run_pardl(tc.exe, [url, str(link), "--status", str(status)])
+            assert_eq(result.returncode, 2, "metadata symlinks must be rejected")
+            assert path.is_symlink()
+            path.unlink()
+            assert_eq(target.read_bytes(), b"abcd" + bytes(4), "preserve partial output")
+    assert_eq((tc.workdir / "existing").read_bytes(), b"preserve", "metadata target")
+    assert not (tc.workdir / "missing").exists()
+
+    state.write_bytes(struct.pack("<QIIq256s128sqqq", 0x4C44525054415453, 2, 1, 8, b"", b"", 0, 7, 4))
+    result = run_pardl(tc.exe, [url, str(link)])
+    assert_eq(result.returncode, 0, result.stderr)
+    assert_eq([r["range"] for r in tc.state.get_requests], [(4, 7)], "resume at resolved target")
+    assert_eq(target.read_bytes(), b"abcdefgh", "resume via symlink")
+    assert not state.exists() and not Path(f"{link}.pardl").exists()
+
+
+def test_linux_status_utf8(tc: TestCtx) -> None:
+    url = f"{tc.base_url}/small8"
+    status = tc.workdir / "status.json"
+    for invalid in (b"\xff", b"\xc0\x80", b"\xed\xa0\x80", b"\xe2\x82"):
+        bad = os.fsdecode(invalid)
+        for source, name in ((url, "file-" + bad), (url + "?" + bad, "file")):
+            out = tc.workdir / name
+            result = run_pardl(tc.exe, [source, str(out), "--status", str(status)])
+            assert_eq(result.returncode, 2, "invalid UTF-8 in status fields")
+            assert "UTF-8" in result.stderr
+            assert not out.exists() and not status.exists()
+
+    out = tc.workdir / "日本語-🌐"
+    result = run_pardl(tc.exe, [url, str(out), "--status", str(status)])
+    assert_eq(result.returncode, 0, result.stderr)
+    assert_eq(json.loads(status.read_bytes())["output"], str(out), "UTF-8 preserved")
+
+
+def test_linux_locked_output(tc: TestCtx) -> None:
+    # The probe starts after the output lock is taken and before workers start.
+    for endpoint, expected in (("small8", b"abcdefgh"), ("upper8-no-range", b"ABCDEFGH")):
+        tc.state.reset_counters()
+        original = tc.workdir / endpoint
+        original.touch()
+        other = tc.workdir / (endpoint + ".other")
+        other.write_bytes(b"untouched")
+        link = tc.workdir / (endpoint + ".link")
+        link.symlink_to(original)
+        proc = subprocess.Popen(
+            [str(tc.exe), f"{tc.base_url}/{endpoint}?pause-head", str(link), "--quiet"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            assert tc.state.lock_hold_entered.wait(timeout=10), "HEAD did not arrive"
+            link.unlink()
+            link.symlink_to(other)
+        finally:
+            tc.state.lock_hold_event.set()
+            _, err = proc.communicate(timeout=15)
+        assert_eq(other.read_bytes(), b"untouched", "replacement target must be preserved")
+        assert_eq(proc.returncode, 0, err)
+        assert_eq(original.read_bytes(), expected, "payload belongs to locked file")
+        if endpoint == "upper8-no-range":
+            assert_eq(len(tc.state.get_requests), 2, "partial single-stream response was retried")
 
 
 TestFn = Callable[[TestCtx], None]
@@ -4950,14 +5123,22 @@ TESTS: list[tuple[str, TestFn]] = [
 ]
 
 
+if sys.platform.startswith("linux"):
+    TESTS.append(("linux_paths", test_linux_paths))
+    TESTS.append(("linux_unrelated_checkpoints", test_linux_unrelated_checkpoints))
+    TESTS.append(("linux_symlink_metadata", test_linux_symlink_metadata))
+    TESTS.append(("linux_status_utf8", test_linux_status_utf8))
+    TESTS.append(("linux_locked_output", test_linux_locked_output))
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Run local edge-case and regression tests for pardl.")
     parser.add_argument(
         "--exe",
         type=Path,
-        default=repo_root / "pardl.exe",
-        help="Path to pardl.exe (default: <repo>/pardl.exe)",
+        default=repo_root / ("pardl.exe" if os.name == "nt" else "pardl"),
+        help="Path to the pardl executable (default: repository root)",
     )
     parser.add_argument(
         "--size-mb",
@@ -4981,7 +5162,7 @@ def main() -> int:
     exe = args.exe.resolve()
     if not exe.is_file():
         print(f"error: pardl binary not found at {exe}", file=sys.stderr)
-        print("Build it first with build.cmd or pass --exe <path>.", file=sys.stderr)
+        print("Build it first with make or build.cmd, or pass --exe <path>.", file=sys.stderr)
         return 2
 
     if args.size_mb < 0.5:

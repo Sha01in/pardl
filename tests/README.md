@@ -34,7 +34,9 @@
 
 ## Running
 
-Build `pardl.exe` first (from repo root):
+On Linux, run `make test` from the repository root. To use a specific build, run `python3 tests/run_tests.py --exe ./pardl`. The Linux suite checks case-sensitive paths, symlinked directories, literal backslashes, hard-link collisions, checkpoint replacement, and UTF-8 status fields. It also changes the output symlink during the initial HTTP probe and checks that both parallel downloads and single-stream retries write only to the locked target. Windows drive-letter and 8.3 alias tests require Windows.
+
+On Windows, build `pardl.exe` from the repository root.
 
 ```cmd
 build.cmd

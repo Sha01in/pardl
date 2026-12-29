@@ -1,4 +1,5 @@
 # Build outputs
+/pardl
 pardl.exe
 *.exe
 *.obj
