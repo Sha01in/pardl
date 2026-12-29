@@ -1,0 +1,36 @@
+# Build outputs
+pardl.exe
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.dll
+*.lib
+*.a
+*.out
+
+# Runtime downloads, resume sidecars, status files, and logs
+*.pardl
+*.pardl.tmp*
+*.status.json
+*.status.json.tmp*
+*-status.json
+*-status.json.tmp*
+status.json
+status.json.tmp*
+*.log
+*.tmp
+pardl-tmp/
+tmp/
+
+# Python test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*~
