@@ -1,0 +1,68 @@
+name: FTLC
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ftlc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.platform }} x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            runner: ubuntu-26.04
+            asset: ftlc-x64-linux
+            sha256: 2d10f303ee3d57c4d565b02c313d2d585c59ec1602b83d92bd54fc32983e6ab7
+          - platform: Windows
+            runner: windows-2025
+            asset: ftlc-x64-windows
+            sha256: d0db73805c26686a4c3793e83859b13aac2bd7e8fe75aa7dde8a9e157eb29def
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download and verify FTLC
+        shell: pwsh
+        env:
+          VERSION: 0.5.5
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          $name = if ($IsWindows) { 'ftlc.exe' } else { 'ftlc' }
+          $compiler = Join-Path $env:RUNNER_TEMP $name
+          $url = "https://github.com/rysana-os/ftlc/releases/download/$env:VERSION/$env:ASSET"
+          Invoke-WebRequest -Uri $url -OutFile $compiler -MaximumRetryCount 3
+          if ((Get-FileHash $compiler -Algorithm SHA256).Hash -ne $env:SHA256) {
+            throw "SHA-256 mismatch for $env:ASSET"
+          }
+          if ($IsLinux) { chmod +x $compiler }
+          "FTLC=$compiler" >> $env:GITHUB_ENV
+          & $compiler --version
+
+      - name: Build on Linux
+        if: runner.os == 'Linux'
+        run: make CC="$FTLC"
+
+      - name: Build on Windows
+        if: runner.os == 'Windows'
+        run: .\build.cmd
+
+      - name: Run local HTTP regression tests
+        run: |
+          curl --version
+          python --version
+          python -u tests/run_tests.py
