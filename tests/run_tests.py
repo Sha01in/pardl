@@ -4994,6 +4994,14 @@ def test_posix_unrelated_checkpoints(tc: TestCtx) -> None:
     assert_eq(result.returncode, 0, result.stderr)
     assert_eq(linked.read_bytes(), b"abcdefgh", "hard-linked .pardl output")
 
+    # A valid hard link can be too long to have a checkpoint of its own.
+    # That must not prevent a download under the short name.
+    long_link = tc.workdir / ("a" * 255)
+    os.link(out, long_link)
+    result = run_pardl(tc.exe, [url, str(linked), "--no-resume"])
+    assert_eq(result.returncode, 0, result.stderr)
+    assert_eq(long_link.read_bytes(), b"abcdefgh", "long hard link preserved")
+
     (tc.workdir / "other").touch()
     unrelated = tc.workdir / "other.pardl"
     unrelated.symlink_to("other")

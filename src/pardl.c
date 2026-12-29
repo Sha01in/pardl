@@ -1670,20 +1670,33 @@ static bool find_legacy_alias_sidecars(const char *output_path, const char *stat
             error = errno;
             break;
         }
-        /* Look up <link>.pardl through the filesystem. A directory listing
-         * can spell the suffix .PARDL on case-insensitive volumes. */
-        if (entry->d_ino != out_st_opt->st_ino) continue;
+        /* Scan actual checkpoints. A hard link may be too long to append
+         * ".pardl", and d_ino need not match stat on every filesystem. */
         const char *name = entry->d_name;
         size_t len = strlen(name);
-        if (prefix + len + 6 >= sizeof(path)) {
+        if (len <= 6 || strcasecmp(name + len - 6, ".pardl")) continue;
+        if (prefix + len >= sizeof(path)) {
             error = ENAMETOOLONG;
             break;
         }
-        memcpy(path + prefix, name, len + 1);
+        memcpy(path + prefix, name, len - 6);
+        path[prefix + len - 6] = '\0';
         struct stat entry_st;
         if (lstat(path, &entry_st) != 0 || entry_st.st_dev != out_st_opt->st_dev ||
             entry_st.st_ino != out_st_opt->st_ino) continue;
-        memcpy(path + prefix + len, ".pardl", 7);
+
+        /* Resolve the stem to its stored spelling before comparing with
+         * the canonical checkpoint. Let the volume match the suffix. */
+        char stem[PATH_MAX];
+        if (!realpath(path, stem)) {
+            error = errno;
+            break;
+        }
+        int n = snprintf(path, sizeof(path), "%s.pardl", stem);
+        if (n < 0 || (size_t)n >= sizeof(path)) {
+            error = ENAMETOOLONG;
+            break;
+        }
         if (!strcmp(path, state_path)) continue;
         if (lstat(path, &entry_st) != 0) {
             if (errno == ENOENT) continue;
