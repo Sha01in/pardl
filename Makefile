@@ -13,7 +13,8 @@ test: pardl
 	python3 tests/run_tests.py
 
 install: pardl
-	install -Dm755 pardl "$(DESTDIR)$(PREFIX)/bin/pardl"
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 755 pardl "$(DESTDIR)$(PREFIX)/bin/pardl"
 
 clean:
 	$(RM) pardl

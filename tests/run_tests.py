@@ -2463,8 +2463,7 @@ def test_16_status_path_collision_and_lifecycle(tc: TestCtx) -> None:
     assert_eq(res1.returncode, 2, "status == output must fail with exit 2")
     assert_eq(out_file.read_bytes(), b"PRESERVE_ME", "output must be untouched on exact collision")
 
-    if os.name == "nt":
-        # Case-insensitive collision on Windows
+    if (tc.workdir / "targetfile.bin").exists():
         res2 = run_pardl(
             tc.exe,
             [f"{tc.base_url}/asset", str(out_file), "--status", str(tc.workdir / "targetfile.bin"), "--quiet"],
@@ -2579,14 +2578,14 @@ def test_18_interrupted_checkpoint_resume_noncontiguous(tc: TestCtx) -> None:
         assert checkpoint_ready, "expected periodic checkpoint with unfinished chunk 0 and completed later chunks"
     finally:
         proc.terminate()
-        if sys.platform.startswith("linux"):
+        if os.name == "posix":
             # A second SIGTERM during cleanup must not revert to the default action.
             time.sleep(0.01)
             proc.terminate()
         tc.state.slow_first_chunk_hold.set()
         proc.wait(timeout=5)
 
-    if sys.platform.startswith("linux"):
+    if os.name == "posix":
         assert_eq(proc.returncode, 130, "repeated SIGTERM must checkpoint and exit cleanly")
     assert sidecar.exists(), "sidecar must remain after interrupted transfer"
 
@@ -4171,8 +4170,8 @@ def test_40_unrelated_trailing_dot_space_pardl_preserved(tc: TestCtx) -> None:
     assert_eq(json.loads(st_dot.read_text(encoding="utf-8"))["done"], True, "unrelated trailing-dot --status done")
 
 
-def test_41_case_sensitive_ntfs_hardlinked_sidecars(tc: TestCtx) -> None:
-    cs_dir = tc.workdir / "case_sensitive_ntfs_dir"
+def test_41_hardlinked_sidecar_case_sensitivity(tc: TestCtx) -> None:
+    cs_dir = tc.workdir / "case_sensitive_dir"
     cs_dir.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         enable = subprocess.run(
@@ -4197,6 +4196,40 @@ def test_41_case_sensitive_ntfs_hardlinked_sidecars(tc: TestCtx) -> None:
     sc_upper = cs_dir / "Out.bin.pardl"
     sc_lower = cs_dir / "out.bin.pardl"
     sc_allcaps = cs_dir / "OUT.bin.pardl"
+
+    out_upper.touch()
+    if out_lower.exists():
+        # Exercise case-insensitive paths on the actual test volume.
+        out_upper.unlink()
+        for status in (out_lower, sc_lower, cs_dir / "OUT.BIN.PARDL"):
+            res = run_pardl(tc.exe, [f"{tc.base_url}/small8", str(out_upper), "--status", str(status)])
+            assert_eq(res.returncode, 2, "missing case-variant output or checkpoint collision")
+            assert not out_upper.exists() and not status.exists()
+
+        partial = b"abcd" + bytes(4)
+        out_upper.write_bytes(partial)
+        alias = cs_dir / "Other.bin"
+        os.link(out_upper, alias)
+        for status in (cs_dir / "OTHER.bin.PARDL", cs_dir / "out.BIN.Pardl"):
+            for existing in (False, True):
+                if existing:
+                    status.write_bytes(sidecar_bytes)
+                res = run_pardl(tc.exe, [f"{tc.base_url}/small8", str(out_lower), "--status", str(status)])
+                assert_eq(res.returncode, 2, "case-variant checkpoint must not become status")
+                assert_eq(out_upper.read_bytes(), partial, "partial output preserved")
+                if existing:
+                    assert_eq(status.read_bytes(), sidecar_bytes, "checkpoint preserved")
+                else:
+                    assert not status.exists()
+
+            tc.state.reset_counters()
+            res = run_pardl(tc.exe, [f"{tc.base_url}/small8", str(out_lower)])
+            assert_eq(res.returncode, 0, res.stderr)
+            assert_eq([r["range"] for r in tc.state.get_requests], [(4, 7)], "only missing bytes")
+            assert_eq(out_upper.read_bytes(), b"abcdefgh", "case-variant checkpoint resume")
+            assert not status.exists()
+            out_upper.write_bytes(partial)
+        return
 
     # Part A (Astra repro): hardlinked Out.bin and out.bin; out.bin.pardl exists;
     # --no-resume via Out.bin MUST remove out.bin.pardl so follow-up resume via out.bin never mixes ABCDefgh
@@ -4924,10 +4957,10 @@ def test_51_range_probe_retry_head_target_after_get_redirect(tc: TestCtx) -> Non
     assert all(r["if_match"] == tag for r in transfers), "every transfer must carry the complete If-Match"
 
 
-def test_linux_paths(tc: TestCtx) -> None:
+def test_posix_paths(tc: TestCtx) -> None:
     alias = tc.workdir / "alias"
     alias.symlink_to(tc.workdir, target_is_directory=True)
-    out = tc.workdir / r"Linux:File\name. "
+    out = tc.workdir / r"POSIX:File\name. "
     url = f"{tc.base_url}/small8"
     for suffix in ("", ".pardl"):
         status = alias / (out.name + suffix)
@@ -4938,7 +4971,7 @@ def test_linux_paths(tc: TestCtx) -> None:
     status = alias / "status.json"
     result = run_pardl(tc.exe, [url, str(out), "--status", str(status)], cwd=tc.workdir)
     assert_eq(result.returncode, 0, result.stderr)
-    assert_eq(out.read_bytes(), b"abcdefgh", "literal Linux filename")
+    assert_eq(out.read_bytes(), b"abcdefgh", "literal POSIX filename")
     assert_eq(json.loads(status.read_text())["output"], str(out), "status filename")
     assert not (tc.workdir / "NUL").exists()
 
@@ -4950,7 +4983,7 @@ def test_linux_paths(tc: TestCtx) -> None:
     assert_eq(out.read_bytes(), b"abcdefgh", "hard-linked output preserved")
 
 
-def test_linux_unrelated_checkpoints(tc: TestCtx) -> None:
+def test_posix_unrelated_checkpoints(tc: TestCtx) -> None:
     url = f"{tc.base_url}/small8"
     (tc.workdir / "foo").touch()
     out = tc.workdir / "foo.pardl"
@@ -4985,7 +5018,7 @@ def test_linux_unrelated_checkpoints(tc: TestCtx) -> None:
             parent.chmod(0o755)
 
 
-def test_linux_symlink_metadata(tc: TestCtx) -> None:
+def test_posix_symlink_metadata(tc: TestCtx) -> None:
     url = f"{tc.base_url}/small8"
     dest = tc.workdir / "dest"
     dest.mkdir()
@@ -5020,7 +5053,7 @@ def test_linux_symlink_metadata(tc: TestCtx) -> None:
     assert not state.exists() and not Path(f"{link}.pardl").exists()
 
 
-def test_linux_status_utf8(tc: TestCtx) -> None:
+def test_posix_status_utf8(tc: TestCtx) -> None:
     url = f"{tc.base_url}/small8"
     status = tc.workdir / "status.json"
     for invalid in (b"\xff", b"\xc0\x80", b"\xed\xa0\x80", b"\xe2\x82"):
@@ -5038,7 +5071,7 @@ def test_linux_status_utf8(tc: TestCtx) -> None:
     assert_eq(json.loads(status.read_bytes())["output"], str(out), "UTF-8 preserved")
 
 
-def test_linux_locked_output(tc: TestCtx) -> None:
+def test_posix_locked_output(tc: TestCtx) -> None:
     # The probe starts after the output lock is taken and before workers start.
     for endpoint, expected in (("small8", b"abcdefgh"), ("upper8-no-range", b"ABCDEFGH")):
         tc.state.reset_counters()
@@ -5109,7 +5142,7 @@ TESTS: list[tuple[str, TestFn]] = [
     ("etag_comma_inside_opaque_tag", test_38_etag_comma_inside_opaque_tag),
     ("cmdline_escaping_16k_backslash_etag", test_39_cmdline_escaping_16k_backslash_etag),
     ("unrelated_trailing_dot_space_pardl_preserved", test_40_unrelated_trailing_dot_space_pardl_preserved),
-    ("case_sensitive_ntfs_hardlinked_sidecars", test_41_case_sensitive_ntfs_hardlinked_sidecars),
+    ("hardlinked_sidecar_case_sensitivity", test_41_hardlinked_sidecar_case_sensitivity),
     ("if_match_attempted_before_omit", test_42_if_match_attempted_before_omit),
     ("unicode_url_utf16_cmdline_fallback", test_43_unicode_url_utf16_cmdline_fallback),
     ("retry_503_keeps_if_match_on_short_target", test_44_retry_503_keeps_if_match_on_short_target),
@@ -5123,12 +5156,12 @@ TESTS: list[tuple[str, TestFn]] = [
 ]
 
 
-if sys.platform.startswith("linux"):
-    TESTS.append(("linux_paths", test_linux_paths))
-    TESTS.append(("linux_unrelated_checkpoints", test_linux_unrelated_checkpoints))
-    TESTS.append(("linux_symlink_metadata", test_linux_symlink_metadata))
-    TESTS.append(("linux_status_utf8", test_linux_status_utf8))
-    TESTS.append(("linux_locked_output", test_linux_locked_output))
+if os.name == "posix":
+    TESTS.append(("posix_paths", test_posix_paths))
+    TESTS.append(("posix_unrelated_checkpoints", test_posix_unrelated_checkpoints))
+    TESTS.append(("posix_symlink_metadata", test_posix_symlink_metadata))
+    TESTS.append(("posix_status_utf8", test_posix_status_utf8))
+    TESTS.append(("posix_locked_output", test_posix_locked_output))
 
 
 def main() -> int:

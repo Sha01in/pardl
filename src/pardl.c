@@ -1,14 +1,22 @@
 /*
- * pardl.c — Fast parallel HTTP Range downloader (C23, Linux and Windows x64)
+ * pardl.c — Fast parallel HTTP Range downloader (C23, Linux, macOS and Windows)
  *
  * Uses OS pthreads + independent file descriptors (pwrite at 64-bit offsets) +
  * system curl spawned directly via posix_spawnp() with separate
  * header (-D %) and body pipes (no shell escaping hazards, no temp chunk files).
  */
 
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#else
 #define _POSIX_C_SOURCE 200809L
 #ifdef __linux__
 #define _XOPEN_SOURCE 700
+#endif
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+#define PARDL_POSIX 1
 #define CURL_PROGRAM "curl"
 #define NULL_DEVICE "/dev/null"
 #else
@@ -570,7 +578,7 @@ static size_t utf8_next_utf16_units(const unsigned char **pp) {
     return 0;
 }
 
-#ifdef __linux__
+#ifdef PARDL_POSIX
 static bool valid_utf8(const char *s) {
     const unsigned char *p = (const unsigned char *)s;
     while (*p) {
@@ -648,7 +656,7 @@ static RequestUrls select_request_urls(const Config *cfg, const ProbeResult *pro
     const char *alt = NULL;
     const char *effective = probe->effective_url;
     if (is_origin_safe_effective_url(cfg, effective) && strcmp(effective, cfg->url) != 0) {
-#ifdef __linux__
+#ifdef PARDL_POSIX
         preferred = effective;
         alt = cfg->url;
 #else
@@ -664,7 +672,7 @@ static RequestUrls select_request_urls(const Config *cfg, const ProbeResult *pro
 #endif
     }
     const char *head = probe->head_url;
-#ifdef __linux__
+#ifdef PARDL_POSIX
     bool head_first = head && strlen(head) < strlen(preferred);
 #else
     bool head_first = head && win_quoted_arg_len(head) < win_quoted_arg_len(preferred);
@@ -681,7 +689,7 @@ static const char *request_url_at(const RequestUrls *urls, int attempt) {
     return urls->items[attempt % urls->count];
 }
 
-#ifndef __linux__
+#ifndef PARDL_POSIX
 /* Windows-aware path canonicalization for artifact collision detection.
  * Matches Win32 GetFullPathName / NTFS semantics for nonexistent files:
  *  - rejects Win32 device/extended prefixes (\\?\, \\.\) and NTFS alternate data streams (:)
@@ -1106,8 +1114,8 @@ static char *derive_state_path(const char *output_path, bool *out_invalid_syntax
     }
 #else
 /* Resolve the parent even before the leaf exists. Preserve case, trailing
- * dots, backslashes and other ordinary Linux filename characters. */
-static bool resolve_linux_path(const char *path, char out[PATH_MAX]) {
+ * dots, backslashes and other ordinary POSIX filename characters. */
+static bool resolve_posix_path(const char *path, char out[PATH_MAX]) {
     if (realpath(path, out)) return true;
     if (errno != ENOENT) return false;
     struct stat st;
@@ -1130,7 +1138,7 @@ static bool resolve_linux_path(const char *path, char out[PATH_MAX]) {
 static char *derive_state_path(const char *output_path, bool *out_invalid_syntax) {
     if (out_invalid_syntax) *out_invalid_syntax = false;
     char resolved_out[PATH_MAX];
-    if (!resolve_linux_path(output_path, resolved_out)) {
+    if (!resolve_posix_path(output_path, resolved_out)) {
         fprintf(stderr, "error: cannot resolve output path: %s\n", output_path);
         if (out_invalid_syntax) *out_invalid_syntax = true;
         return NULL;
@@ -1181,7 +1189,7 @@ static bool path_list_add(PathList *pl, const char *path) {
     return true;
 }
 
-#ifndef __linux__
+#ifndef PARDL_POSIX
 /* Determine whether an existing directory (parent_dir) uses case-sensitive filename lookups
  * (e.g. NTFS per-directory FileCaseSensitiveInfo) using an existing entry name in parent_dir
  * that contains at least one ASCII letter.
@@ -1662,20 +1670,26 @@ static bool find_legacy_alias_sidecars(const char *output_path, const char *stat
             error = errno;
             break;
         }
+        /* Look up <link>.pardl through the filesystem. A directory listing
+         * can spell the suffix .PARDL on case-insensitive volumes. */
+        if (entry->d_ino != out_st_opt->st_ino) continue;
         const char *name = entry->d_name;
         size_t len = strlen(name);
-        if (len <= 6 || strcmp(name + len - 6, ".pardl") ||
-            !strcmp(name, state_path + prefix)) continue;
-        if (prefix + len >= sizeof(path)) {
+        if (prefix + len + 6 >= sizeof(path)) {
             error = ENAMETOOLONG;
             break;
         }
-        memcpy(path + prefix, name, len - 6);
-        path[prefix + len - 6] = '\0';
+        memcpy(path + prefix, name, len + 1);
         struct stat entry_st;
         if (lstat(path, &entry_st) != 0 || entry_st.st_dev != out_st_opt->st_dev ||
             entry_st.st_ino != out_st_opt->st_ino) continue;
-        memcpy(path + prefix + len - 6, ".pardl", 7);
+        memcpy(path + prefix + len, ".pardl", 7);
+        if (!strcmp(path, state_path)) continue;
+        if (lstat(path, &entry_st) != 0) {
+            if (errno == ENOENT) continue;
+            error = errno;
+            break;
+        }
         if (!path_list_add(out_list, path)) {
             error = ENOMEM;
             break;
@@ -1702,7 +1716,30 @@ static bool unlink_legacy_sidecars_checked(const PathList *legacy_sidecars, int 
     return true;
 }
 
-#ifdef __linux__
+#ifdef PARDL_POSIX
+/* A status file may also name the checkpoint of a hard link. Check
+ * mixed-case suffixes using the volume. Without _PC_CASE_SENSITIVE
+ * (e.g. stock FTLC 0.5.5), repeat the lookup after status creation. */
+static bool status_is_checkpoint(const char *status, const struct stat *output) {
+    size_t len = strlen(status);
+    if (len <= 6 || len >= PATH_MAX || strcasecmp(status + len - 6, ".pardl")) return false;
+    char path[PATH_MAX];
+    memcpy(path, status, len - 6);
+    path[len - 6] = '\0';
+    struct stat stem;
+    if (stat(path, &stem) != 0 || stem.st_dev != output->st_dev ||
+        stem.st_ino != output->st_ino) return false;
+    if (!strcmp(status + len - 6, ".pardl")) return true;
+#ifdef _PC_CASE_SENSITIVE
+    long sensitive = pathconf(path, _PC_CASE_SENSITIVE);
+    if (sensitive >= 0) return !sensitive;
+#endif
+    memcpy(path + len - 6, ".pardl", 7);
+    struct stat a, b;
+    return lstat(path, &a) == 0 && lstat(status, &b) == 0 &&
+           a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
 static bool validate_artifact_paths(const Config *cfg, const char *state_path,
                                     const PathList *legacy_sidecars) {
     const char *paths[] = {cfg->output_path, state_path, cfg->status_path};
@@ -1714,7 +1751,7 @@ static bool validate_artifact_paths(const Config *cfg, const char *state_path,
          * meaning on the next run. Only follow symlinks for the output. */
         exists[i] = (i == 0 ? stat(paths[i], &info[i]) : lstat(paths[i], &info[i])) == 0;
         if ((exists[i] ? !S_ISREG(info[i].st_mode) : errno != ENOENT) ||
-            !resolve_linux_path(paths[i], resolved[i])) {
+            !resolve_posix_path(paths[i], resolved[i])) {
             fprintf(stderr, "error: invalid download or metadata path: %s\n", paths[i]);
             return false;
         }
@@ -1738,19 +1775,9 @@ static bool validate_artifact_paths(const Config *cfg, const char *state_path,
             return false;
         }
     }
-    /* Do not let status publication create a checkpoint for another name
-     * of this output, even if the checkpoint does not exist yet. */
-    if (cfg->status_path && exists[0]) {
-        size_t len = strlen(resolved[2]);
-        if (len > 6 && !strcmp(resolved[2] + len - 6, ".pardl")) {
-            resolved[2][len - 6] = '\0';
-            struct stat stem;
-            if (stat(resolved[2], &stem) == 0 && stem.st_dev == info[0].st_dev &&
-                stem.st_ino == info[0].st_ino) {
-                fprintf(stderr, "error: --status conflicts with an output alias checkpoint\n");
-                return false;
-            }
-        }
+    if (cfg->status_path && exists[0] && status_is_checkpoint(resolved[2], &info[0])) {
+        fprintf(stderr, "error: --status conflicts with an output alias checkpoint\n");
+        return false;
     }
     return true;
 }
@@ -2778,8 +2805,8 @@ static bool reap_standalone_child(pid_t pid, bool force_kill, int64_t grace_ms, 
     return ok;
 }
 
-#ifdef __linux__
-/* ftruncate can extend a file with holes directly on Linux. */
+#ifdef PARDL_POSIX
+/* ftruncate can extend a file with holes directly on Linux and macOS. */
 static bool try_set_sparse_flag(const char *path) {
     (void)path;
     return true;
@@ -4946,7 +4973,7 @@ static bool download_chunk(Worker *w, int out_fd, uint8_t *write_buf, Chunk *chu
 }
 
 static int open_worker_output(const DownloadCtx *ctx, bool reset) {
-#ifdef __linux__
+#ifdef PARDL_POSIX
     /* A symlink can change during the probe. Keep writing to the inode
      * we locked. F_DUPFD_CLOEXEC also prevents inheritance by curl. */
     int fd = fcntl(ctx->lock_fd, F_DUPFD_CLOEXEC, 3);
@@ -5701,8 +5728,8 @@ static bool parse_cli(int argc, char **argv, Config *cfg) {
     cfg->url = pos_args[0];
     cfg->output_path = pos_args[1];
 
-#ifdef __linux__
-    /* Linux argv can contain arbitrary bytes, but these two strings must
+#ifdef PARDL_POSIX
+    /* POSIX argv can contain arbitrary bytes, but these two strings must
      * round-trip through the UTF-8 status document. */
     if (cfg->status_path && (!valid_utf8(cfg->url) || !valid_utf8(cfg->output_path))) {
         fprintf(stderr, "error: --status requires a UTF-8 URL and output path\n");
@@ -6002,7 +6029,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-#ifdef __linux__
+#ifdef PARDL_POSIX
     /* Keep both handlers installed while an interrupted transfer checkpoints. */
     struct sigaction action = {0};
     action.sa_handler = on_signal;
@@ -6103,14 +6130,15 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-#ifdef __linux__
+#ifdef PARDL_POSIX
     /* If both names were missing on a case-folding filesystem, an initial
      * status write may have created the checkpoint name too. Detect that
      * before the probe can consume JSON as a checkpoint or overwrite it. */
     if (cfg.status_path) {
         struct stat status_st, state_st;
-        if (lstat(state_path, &state_st) == 0 && lstat(cfg.status_path, &status_st) == 0 &&
-            state_st.st_dev == status_st.st_dev && state_st.st_ino == status_st.st_ino) {
+        if ((lstat(state_path, &state_st) == 0 && lstat(cfg.status_path, &status_st) == 0 &&
+             state_st.st_dev == status_st.st_dev && state_st.st_ino == status_st.st_ino) ||
+            status_is_checkpoint(cfg.status_path, &out_st)) {
             fprintf(stderr, "error: --status aliases the resume state path\n");
             unlink(cfg.status_path);
             if (created_new_out) unlink(cfg.output_path);
