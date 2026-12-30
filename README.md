@@ -1,13 +1,42 @@
 # pardl
 
-Fast, standalone parallel HTTP/HTTPS Range downloader for Linux, macOS (Apple silicon), and Windows, written in C23.
+`pardl` is a parallel HTTP/HTTPS downloader written in C23 for **Linux, macOS on Apple silicon, and Windows**. It downloads multiple byte ranges at once and writes them directly into one output file. It defaults to 64 streams and supports up to 128.
 
-`pardl` splits large downloads into byte ranges across concurrent OS threads (default 64, up to 128), fetches each range through the system `curl` over separate header and body binary pipes, and writes directly into the preallocated output file at exact 64-bit offsets via `pwrite()`. No temporary chunk files or concatenation are needed.
+## Quick start
+
+You need **curl 8.10.0 or newer** on `PATH` (`curl.exe` on Windows). Run the build command for your platform from the repository root.
+
+| Platform | Compiler | Build | Check the binary |
+| --- | --- | --- | --- |
+| Linux x86-64, including Omarchy | FTLC 0.5.5 or GCC 16 | `make` | `./pardl --version` |
+| macOS on Apple silicon | Apple Clang 21 or FTLC 0.5.5 | `make` | `./pardl --version` |
+| Windows 10/11 x64 | FTLC 0.5.4+ | `build.cmd` | `pardl.exe --version` |
+
+[Build and installation instructions](#building) cover compiler selection, older system versions of curl, and the Windows build script. [CI](.github/workflows/ftlc.yml) uses the published [FTLC 0.5.5](https://github.com/rysana-os/ftlc/releases/tag/0.5.5) binaries on all three platforms. FTLC labels its Apple silicon compiler experimental. Intel Macs are untested.
+
+### Download a file
+
+Choose the command for your platform to download a public FTLC release with four streams. PARDL writes progress to `status.json` in the current directory.
+
+```sh
+# macOS on Apple silicon
+./pardl https://github.com/rysana-os/ftlc/releases/download/0.5.5/ftlc-a64-macos ftlc-a64-macos --streams 4 --status status.json
+
+# Linux on x86-64
+./pardl https://github.com/rysana-os/ftlc/releases/download/0.5.5/ftlc-x64-linux ftlc-x64-linux --streams 4 --status status.json
+```
+
+```cmd
+REM Windows x64 (Command Prompt)
+pardl.exe https://github.com/rysana-os/ftlc/releases/download/0.5.5/ftlc-x64-windows ftlc-x64-windows.exe --streams 4 --status status.json
+```
+
+**To resume an interrupted download**, run the same command again. Keep the output file and its `<output>.pardl` checkpoint together. If the server supports byte ranges, PARDL fetches the missing bytes. Otherwise it restarts with one stream. Use `--no-resume` to start over.
 
 ## Features
 
 - **Parallel Range transfers**: Up to 128 concurrent OS pthreads (`--streams`, default `64`) with per-worker 1 MiB coalesced write buffers. On Linux and macOS, workers use duplicates of the locked file descriptor so a symlink change during the download cannot redirect their writes.
-- **Zero temp files**: Writes directly to 64-bit offsets in the preallocated output file via `pwrite()`.
+- **Direct writes** use `pwrite()` at 64-bit offsets in the preallocated file. PARDL needs no temporary chunk files or final concatenation. It uses temporary files to update checkpoints and JSON status atomically.
 - **System curl** runs directly via `posix_spawnp()` with `-q` first to ignore `.curlrc`. PARDL restricts protocols to HTTP and HTTPS, suppresses proxy CONNECT headers, and reads response headers and body data from separate pipes. TLS, proxy support and HTTP/2 depend on the installed curl build.
 - **Origin-aware redirect handling**: Follows up to 20 HTTP redirects (`--max-redirs 20`), preserves curl's cross-origin credential protection when `Authorization`, `Cookie`, or URL userinfo are present, captures effective URLs dynamically without silent truncation, and automatically falls back to the original URL when a redirected effective URL would exceed Windows' command-line length limit.
 - **Strict HTTP 206 Range validation & trailer isolation**: Validates `Content-Range` start, end, total size, and framing on every 206 response before committing bytes, rejects ambiguous responses carrying both `Transfer-Encoding` and `Content-Length`, allows valid chunked (`Transfer-Encoding: chunked`) or close-delimited 206 responses without `Content-Length` bounded strictly by `Content-Range`, isolates HTTP trailers on the dedicated header channel so they cannot contaminate payload data, and enforces consistent strong `ETag` (`If-Match`) / `Last-Modified` validators across parallel chunks, resume, and single-stream fallback (omitting the `If-Match` request header only if the escaped Windows `CreateProcessW` command line overflows, while keeping strict response `ETag` verification).
@@ -19,18 +48,11 @@ Fast, standalone parallel HTTP/HTTPS Range downloader for Linux, macOS (Apple si
 - **Machine-readable status**: Optional atomic JSON progress file (`--status <file>`) updated at startup, every ~2 s during transfer, and on completion, error, or interruption.
 - **Filesystem-aware preallocation** uses `ftruncate()` directly on Linux and macOS. On Windows it sets the NTFS sparse flag (`fsutil sparse setflag`) before `ftruncate()` to avoid synchronous VDL zero-fill stalls on multi-GB files, and caps automatic chunk size to 16 MiB on non-sparse volumes (exFAT/FAT32) for files >512 MiB.
 
-## Requirements
-
-- **Linux** requires `curl` 8.10.0 or newer on `PATH`, GNU Make and a C23 compiler with pthread support. Tested on x86-64 Omarchy with FTLC 0.5.4, FTLC 0.5.5 and GCC 16.
-- **macOS** requires `curl` 8.10.0 or newer on `PATH`, Make, and a C23 compiler. Tested on Apple silicon with Apple Clang 21 and [FTLC 0.5.5](https://github.com/rysana-os/ftlc/releases/tag/0.5.5) (`ftlc-a64-macos`, experimental). Intel Macs are untested.
-- **Windows runtime**: Windows 10 or Windows 11 (x64) with **`curl.exe` 8.10.0 or newer** in `PATH` (for example, updated Windows 10/11 `C:\Windows\System32\curl.exe` or a newer official Windows `curl.exe` build). `pardl` checks `curl.exe -q -V` at startup because header-pipe isolation (`-D %`) requires curl 8.10.0+.
-- **Optional runtime tool**: `fsutil.exe` (built into Windows) for NTFS sparse-file optimization; if unavailable or on a non-NTFS volume, `pardl` falls back cleanly.
-- **Windows build**: FTLC 0.5.4+ (`ftlc.exe`, x64-windows) — see [Building](#building).
-- **Tests**: Python 3.11+ (standard library only, no third-party packages).
-
 ## Building
 
 ### Linux and macOS
+
+Use GNU Make and a C23 compiler with pthread support. PARDL checks the curl version at startup because it uses `-D %` to read headers separately from the response body.
 
 On macOS, install the Xcode Command Line Tools with `xcode-select --install` if needed. Check `curl --version` before running PARDL. If the bundled curl is older than 8.10.0, put a newer one first on `PATH`. With Homebrew, run the following in your shell.
 
@@ -51,19 +73,18 @@ make install
 
 Make prefers `ftlc` on `PATH` and falls back to `cc`. Use `make -B CC=clang`, `make -B CC=gcc`, or `make -B CC=/path/to/ftlc` to rebuild with a specific compiler. The optional install step puts `pardl` in `~/.local/bin` by default. Set `PREFIX` to change the installation directory.
 
-Add `~/.local/bin` to your `PATH` if needed. For example, download the FTLC 0.5.5 release for your platform with four streams.
+To run `pardl` from any directory after installation, add the install directory to your shell’s `PATH` if needed.
 
 ```sh
-# macOS on Apple silicon
-pardl https://github.com/rysana-os/ftlc/releases/download/0.5.5/ftlc-a64-macos ftlc-a64-macos --streams 4
-
-# Linux on x86-64
-pardl https://github.com/rysana-os/ftlc/releases/download/0.5.5/ftlc-x64-linux ftlc-x64-linux --streams 4
+export PATH="$HOME/.local/bin:$PATH"
+pardl --version
 ```
 
 ### Windows with FTLC
 
-Run `build.cmd` from the repository root (or any directory):
+Use `ftlc.exe` for Windows x64 and check `curl.exe --version`. If the bundled curl is older than 8.10.0, put a newer `curl.exe` first on `PATH`. The built-in `fsutil.exe` is optional and enables sparse files on NTFS.
+
+Run the build script from the repository root in Command Prompt.
 
 ```cmd
 build.cmd
@@ -123,13 +144,27 @@ Value-taking long options accept either `--option value` or `--option=value`. Bo
 
 ## Examples
 
-### Basic multi-stream download
+### Linux and macOS examples
+
+After `make install`, you can use `pardl` from your shell. This example uses eight streams and records progress in a separate JSON file.
+
+```sh
+pardl "https://example.com/archive.7z" archive.7z --streams 8 --status archive.status.json
+```
+
+To discard a partial download and start over with a fixed chunk size, run the following command.
+
+```sh
+pardl "https://example.com/archive.7z" archive.7z --no-resume --chunk-size 8M --retries 10
+```
+
+### Windows Command Prompt
 
 ```cmd
 pardl.exe "https://example.com/archive.7z" "D:\downloads\archive.7z"
 ```
 
-### CDN / file-host download (e.g. AkiraBox) with `Referer` and `User-Agent`
+#### Custom headers and user agent
 
 Many file hosts and CDNs require a matching `Referer` header and browser `User-Agent` on both the initial probe and every range request:
 
@@ -141,13 +176,13 @@ pardl.exe "https://cdn.example.invalid/dl/file.7z?token=abc&expires=123" "D:\dow
   --status "D:\downloads\file.status.json"
 ```
 
-### Overwrite from scratch with custom chunk size and retries
+#### Overwrite from scratch with custom chunk size and retries
 
 ```cmd
 pardl.exe "https://example.com/image.iso" "image.iso" --no-resume --streams 32 --chunk-size 8M --retries 10
 ```
 
-### Resume after interruption or tail truncation
+#### Resume after interruption or tail truncation
 
 Re-run the same command (`--resume` is enabled by default):
 
@@ -155,7 +190,7 @@ Re-run the same command (`--resume` is enabled by default):
 pardl.exe "https://example.com/archive.7z" "D:\downloads\archive.7z" --streams 64
 ```
 
-### Public GitHub asset speed test
+#### Public GitHub asset speed test
 
 See [examples/github_speed_test.cmd](examples/github_speed_test.cmd) for a ready-to-run 109.69 MiB GitHub release download + SHA-256 verification script.
 
@@ -202,6 +237,7 @@ When `--status <file>` is provided, `pardl` writes to a unique exclusively creat
 
 1. **Interrupted parallel download (`<output>.pardl` sidecar present)**:
    - Before preallocating or extending the output file, `pardl` validates the chunk plan and atomically writes + `fsync()`s `<output>.pardl` (format v2 when `ETag` < 256 bytes and `Last-Modified` < 128 bytes, or format v3 with variable-length validators up to 16 KiB: magic `STATPRDL`, `total_bytes`, strong `ETag` and `Last-Modified` validators when provided, chunk count, and `[start, end, cursor]` per chunk; v1/v2/v3 sidecars are all readable on resume). Updates replace the sidecar atomically so valid checkpoints are preserved if a write fails.
+   - On Linux and macOS, PARDL looks for checkpoints under other hard links to the same output in the same directory. A different spelling of one checkpoint on a case-insensitive volume counts once. If multiple checkpoint entries exist, PARDL stops so you can choose which to keep or start over with `--no-resume`.
    - On Windows volumes with 8.3 short names enabled, `pardl` derives the canonical `<longname>.pardl` sidecar path, detects both long and legacy 8.3 short-name sidecar spellings (e.g. `SOMELO~1.BIN.pardl` written by earlier versions) before declaring completion or allowing `--status` writes, atomically migrates an unambiguous legacy 8.3 checkpoint to the canonical long-name sidecar, and refuses to guess when both exist under `--resume`.
    - On re-run, if the sidecar validates against the remote `total_bytes`, strong validators (both `ETag` and `Last-Modified`, rejecting resumes where either saved validator changed or disappeared), and forms a contiguous partition of `[0, total_bytes)`, `pardl` clamps any cursor past the actual file size if the output file was externally truncated, atomically publishes the clamped checkpoint **before** resizing the output file, and resumes every unfinished chunk from its saved `cursor`.
    - If the sidecar is corrupt or its `total_bytes` or validator no longer matches (or can no longer be verified against) the remote object, `pardl` restarts from scratch rather than treating the file as complete. If the sidecar exists but cannot be read, `pardl` fails with an error.
@@ -217,7 +253,7 @@ When `--status <file>` is provided, `pardl` writes to a unique exclusively creat
 
 - **Linux and macOS paths** follow the volume’s case rules. On default APFS, `File.bin.PARDL` conflicts with the checkpoint for `file.bin`. On case-sensitive APFS, these names are distinct. The output can be a symlink to an existing regular file. When using `--status`, the URL and output name must be valid UTF-8 so they can be recorded in JSON. PARDL stores its checkpoint next to the resolved target and rejects symlinks for status and checkpoint files. Hard-link checkpoint detection covers only the same directory. Resume using the original path if links span multiple directories.
 - **Process-per-stream model**: Each active stream spawns a curl child process. For very small files (<1 MiB), process spawn overhead outweighs parallelism; `pardl` is designed for tens-of-MiB to multi-GiB transfers.
-- **FTLC runtime dependency**: The supported Windows build relies on FTLC (0.5.4 experimental x64-windows) for its built-in POSIX runtime (`pthreads`, `posix_spawnp`, `poll`, `flock`, 64-bit `pwrite`).
+- **FTLC runtime dependency**: The supported Windows build relies on FTLC (0.5.4+ for Windows x64) for its built-in POSIX runtime (`pthreads`, `posix_spawnp`, `poll`, `flock`, 64-bit `pwrite`).
 - **NTFS sparse file attribute**: For fresh files larger than 16 MiB (and prefix resumes with more than 512 MiB remaining), `pardl` sets the NTFS sparse attribute (`fsutil.exe sparse setflag`) before `ftruncate()` so writing high-offset chunks does not trigger a synchronous multi-GB Valid Data Length (VDL) zero-fill stall. Once the download completes, all ranges are populated with real data; the sparse flag itself remains set unless cleared manually (`fsutil sparse setflag <file> 0`).
 - **exFAT / FAT32 volumes**: Non-sparse filesystems reject `fsutil sparse setflag`. On those volumes, when remaining transfer size exceeds 512 MiB and `--chunk-size` is not explicitly set, `pardl` automatically caps chunk size to 16 MiB so workers advance sequentially with bounded VDL lead. Passing a very large manual `--chunk-size` on exFAT may still trigger OS zero-fill pauses.
 - **Single-stream fallback**: When a server does not support byte ranges, `pardl` falls back to a single stream, truncating the output file and restarting from byte 0 on retry (no mid-file resume).
@@ -228,7 +264,7 @@ When `--status <file>` is provided, `pardl` writes to a unique exclusively creat
 
 On Linux and macOS, run `make test` or `python3 tests/run_tests.py --exe ./pardl`. Two Windows-only path tests are skipped.
 
-The self-contained Python 3.11+ test suite spins up local `127.0.0.1` HTTP servers and verifies redirects, cross-origin credential protection, custom headers, status JSON, `405 HEAD` fallback, strict HTTP 206 Range validation, chunked responses with HTTP trailers, no-range and mixed `200`-to-Range single-stream fallbacks, mid-chunk disconnects, excess trailing bytes, hung-stream timeout recovery, preallocation/sidecar failure safety, checkpoint interrupt/resume, validator-checked resume, path collision rejection, single-writer locking, and CLI validation. On Windows, run the following command.
+The test suite uses only the Python 3.11+ standard library. It starts local `127.0.0.1` HTTP servers and verifies redirects, cross-origin credential protection, custom headers, status JSON, `405 HEAD` fallback, strict HTTP 206 Range validation, chunked responses with HTTP trailers, no-range and mixed `200`-to-Range single-stream fallbacks, mid-chunk disconnects, excess trailing bytes, hung-stream timeout recovery, preallocation/sidecar failure safety, checkpoint interrupt/resume, validator-checked resume, path collision rejection, single-writer locking, and CLI validation. On Windows, run the following command.
 
 ```cmd
 python tests\run_tests.py
