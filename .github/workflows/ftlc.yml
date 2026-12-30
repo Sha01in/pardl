@@ -15,18 +15,22 @@ concurrency:
 
 jobs:
   test:
-    name: ${{ matrix.platform }} x64
+    name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: Linux
+          - platform: Linux x64
             runner: ubuntu-26.04
             asset: ftlc-x64-linux
             sha256: 2d10f303ee3d57c4d565b02c313d2d585c59ec1602b83d92bd54fc32983e6ab7
-          - platform: Windows
+          - platform: macOS arm64
+            runner: macos-26
+            asset: ftlc-a64-macos
+            sha256: 96dd94016a05bb8ecdd035ff28b1383cc3c7b269cffb4368f74a6fa679965fb9
+          - platform: Windows x64
             runner: windows-2025
             asset: ftlc-x64-windows
             sha256: d0db73805c26686a4c3793e83859b13aac2bd7e8fe75aa7dde8a9e157eb29def
@@ -49,12 +53,18 @@ jobs:
           if ((Get-FileHash $compiler -Algorithm SHA256).Hash -ne $env:SHA256) {
             throw "SHA-256 mismatch for $env:ASSET"
           }
-          if ($IsLinux) { chmod +x $compiler }
+          if (-not $IsWindows) { chmod +x $compiler }
           "FTLC=$compiler" >> $env:GITHUB_ENV
           & $compiler --version
 
-      - name: Build on Linux
-        if: runner.os == 'Linux'
+      - name: Use Homebrew curl for header pipe support
+        if: runner.os == 'macOS'
+        run: |
+          brew install curl
+          echo "$(brew --prefix curl)/bin" >> "$GITHUB_PATH"
+
+      - name: Build on Linux and macOS
+        if: runner.os != 'Windows'
         run: make CC="$FTLC"
 
       - name: Build on Windows
@@ -64,5 +74,4 @@ jobs:
       - name: Run local HTTP regression tests
         run: |
           curl --version
-          python --version
-          python -u tests/run_tests.py
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} -u tests/run_tests.py
