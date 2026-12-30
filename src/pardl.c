@@ -1634,6 +1634,28 @@ static bool find_legacy_alias_sidecars(const char *output_path, const char *stat
 }
 
 #else
+/* realpath may preserve caller case on a case-insensitive volume. Drop
+ * the canonical checkpoint by identity only when it identifies one entry.
+ * Two distinct hard-linked checkpoints must still be treated as ambiguous. */
+static int exclude_canonical_checkpoint(PathList *list, const char *state_path) {
+    if (!list->count) return 0;
+    struct stat canon;
+    if (lstat(state_path, &canon) != 0) return errno == ENOENT ? 0 : errno;
+    size_t match = list->count;
+    for (size_t i = 0; i < list->count; ++i) {
+        struct stat st;
+        if (lstat(list->paths[i], &st) != 0) return errno;
+        if (st.st_dev != canon.st_dev || st.st_ino != canon.st_ino) continue;
+        if (match != list->count) return 0;
+        match = i;
+    }
+    if (match != list->count) {
+        free(list->paths[match]);
+        list->paths[match] = list->paths[--list->count];
+    }
+    return 0;
+}
+
 /* A hard link may have its own checkpoint in this directory. Otherwise a
  * preallocated, incomplete file could be mistaken for a finished download. */
 static bool find_legacy_alias_sidecars(const char *output_path, const char *state_path,
@@ -1685,19 +1707,9 @@ static bool find_legacy_alias_sidecars(const char *output_path, const char *stat
         if (lstat(path, &entry_st) != 0 || entry_st.st_dev != out_st_opt->st_dev ||
             entry_st.st_ino != out_st_opt->st_ino) continue;
 
-        /* Resolve the stem to its stored spelling before comparing with
-         * the canonical checkpoint. Let the volume match the suffix. */
-        char stem[PATH_MAX];
-        if (!realpath(path, stem)) {
-            error = errno;
-            break;
-        }
-        int n = snprintf(path, sizeof(path), "%s.pardl", stem);
-        if (n < 0 || (size_t)n >= sizeof(path)) {
-            error = ENAMETOOLONG;
-            break;
-        }
-        if (!strcmp(path, state_path)) continue;
+        /* Probe the lowercase suffix used for checkpoints. On case-sensitive
+         * volumes this leaves unrelated .PARDL files alone. */
+        memcpy(path + prefix + len - 6, ".pardl", 7);
         if (lstat(path, &entry_st) != 0) {
             if (errno == ENOENT) continue;
             error = errno;
@@ -1709,6 +1721,7 @@ static bool find_legacy_alias_sidecars(const char *output_path, const char *stat
         }
     }
     closedir(dir);
+    if (!error) error = exclude_canonical_checkpoint(out_list, state_path);
     if (out_errno) *out_errno = error;
     return error == 0;
 }
@@ -6568,10 +6581,14 @@ int main(int argc, char **argv) {
             return ec;
         }
 
-        /* Remove any stale or superseded legacy 8.3 sidecars now that canonical state_path is published */
+        /* Atomic replacement gives the new checkpoint its own inode, even
+         * when --no-resume started with hard-linked, ambiguous sidecars. */
         int uerr = 0;
-        const char *ufailed = NULL;
-        if (!unlink_legacy_sidecars_checked(&legacy_sidecars, &uerr, &ufailed)) {
+        const char *ufailed = state_path;
+#ifdef PARDL_POSIX
+        uerr = exclude_canonical_checkpoint(&legacy_sidecars, state_path);
+#endif
+        if (uerr || !unlink_legacy_sidecars_checked(&legacy_sidecars, &uerr, &ufailed)) {
             fprintf(stderr, "error: failed to remove stale legacy resume state %s: %s\n",
                     ufailed, strerror(uerr));
             close(lock_fd);

@@ -4229,6 +4229,27 @@ def test_41_hardlinked_sidecar_case_sensitivity(tc: TestCtx) -> None:
             assert_eq(out_upper.read_bytes(), b"abcdefgh", "case-variant checkpoint resume")
             assert not status.exists()
             out_upper.write_bytes(partial)
+
+        # A fresh checkpoint must survive stale-alias cleanup, even when
+        # its previous entry and the alias were links to the same file.
+        mixed = cs_dir / "OUT.BIN.PARDL"
+        mixed.write_bytes(sidecar_bytes)
+        stale = cs_dir / "Other.bin.pardl"
+        os.link(mixed, stale)
+        tc.state.reset_counters()
+        proc = subprocess.Popen(
+            [str(tc.exe), f"{tc.base_url}/lock-hold", str(out_lower), "--no-resume", "--quiet"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            assert tc.state.lock_hold_entered.wait(timeout=10), "transfer never started"
+            assert mixed.exists() and not stale.exists(), "only fresh checkpoint must remain"
+        finally:
+            tc.state.lock_hold_event.set()
+            _, err = proc.communicate(timeout=15)
+        assert_eq(proc.returncode, 0, err)
+        assert_eq(sha256_file(out_upper), tc.expected_sha, "fresh transfer via case alias")
+        assert not mixed.exists()
         return
 
     # Part A (Astra repro): hardlinked Out.bin and out.bin; out.bin.pardl exists;
